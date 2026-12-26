@@ -11,5 +11,6 @@
 	"mounts": [
 		"source=${localEnv:HOME}/.ssh,target=/home/haskell/.ssh,type=bind,readonly"
 	],
+	"postCreateCommand": "ghcup install ghc 9.12.4 --set && ghcup install cabal 3.16.1.0 --set && ghcup install hls 2.15.0.0 --set",
 	"postStartCommand": "cabal update"
 }

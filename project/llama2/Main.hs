@@ -300,11 +300,10 @@ getHeadArray2D layerIdx headIdx headDim (Array3D vec _ sizeY sizeZ) =
   in Array2D { items2D = newItems, nrows = headDim, ncols = ncols }
 
 initDecoderCaches :: ModelConfig -> IO DecoderCache
-initDecoderCaches ModelConfig{numLayers, seqLen, headDimension, decoder} = do
-  let numHeads = length (heads (multiHeadAttention (head (modelLayers decoder))))
-      cacheSize = seqLen * headDimension
+initDecoderCaches ModelConfig{numLayers, numAttentionHeads, seqLen, headDimension} = do
+  let cacheSize = seqLen * headDimension
   layerCachesList <- replicateM numLayers $ do
-    headCachesList <- replicateM numHeads $ do
+    headCachesList <- replicateM numAttentionHeads $ do
       kc <- MV.new cacheSize
       vc <- MV.new cacheSize
       return $ HeadCache { headKeyCache = kc, headValueCache = vc }
