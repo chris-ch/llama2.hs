@@ -23,9 +23,10 @@ source-repository head
 executable llama2
   main-is: Main.hs
   other-modules:
+      Simd
   hs-source-dirs:
       project/llama2
-  build-depends: base,
+  build-depends: base >= 4.21,
     binary,
     bytestring,
     containers,

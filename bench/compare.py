@@ -43,7 +43,7 @@ def main():
                     source = os.path.join(args.llama2c, "run.c")
                     subprocess.run(["gcc", *flags, "-fopenmp", "-o", binary, source, "-lm"], check=True)
                 programs.append((name, simd, threads, c_command(binary)))
-            programs.append(("Haskell", "no", threads, haskell_command(args.haskell, threads)))
+            programs.append(("Haskell", "128-bit", threads, haskell_command(args.haskell, threads)))
         for model in args.models:
             compare(model, programs, args.steps, args.rounds)
 

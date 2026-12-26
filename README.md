@@ -89,20 +89,21 @@ git clone https://github.com/karpathy/llama2.c ../llama2.c
 make compare LLAMA2_C=../llama2.c
 ```
 
-Every program gets the same model, prompt, seed and thread count, and has to write the same text. They are timed from the outside in the same way: the time of a 1-step run, which covers start-up and loading, is subtracted from the time of a 100-step run. The figures are medians of 3 rounds, in tokens per second, on an AMD Ryzen 7 8845HS (8 cores) with GHC 9.6.7:
+Every program gets the same model, prompt, seed and thread count, and has to write the same text. They are timed from the outside in the same way: the time of a 1-step run, which covers start-up and loading, is subtracted from the time of a 100-step run. The figures are medians of 3 rounds, in tokens per second, on an AMD Ryzen 7 8845HS (8 cores) with GHC 9.12.4:
 
 | Version | SIMD | Threads | 15M | 42M | 110M |
 |---|---|---|---|---|---|
-| C, `gcc -O3` | partly | 1 | 124 | 42 | 16 |
-| Haskell | no | 1 | 168 | 84 | 33 |
-| C, `gcc -Ofast -march=native` | yes | 1 | 750 | 288 | 113 |
-| C, `gcc -O3` | partly | 8 | 729 | 287 | 112 |
-| Haskell | no | 8 | 447 | 225 | 97 |
-| C, `gcc -Ofast -march=native` | yes | 8 | 876 | 325 | 126 |
+| C, `gcc -O3` | partly | 1 | 122 | 42 | 15 |
+| Haskell | 128-bit | 1 | 449 | 223 | 92 |
+| C, `gcc -Ofast -march=native` | yes | 1 | 609 | 268 | 109 |
+| C, `gcc -O3` | partly | 8 | 595 | 234 | 88 |
+| Haskell | 128-bit | 8 | 448 | 216 | 97 |
+| C, `gcc -Ofast -march=native` | yes | 8 | 686 | 262 | 120 |
 
 - The C versions are built with `-fopenmp`, which is how llama2.c uses several threads.
-- `-O3` keeps additions in order, so only the multiplications use SIMD. `-Ofast` allows reordering them, which makes full use of it. GHC's native code generator doesn't produce SIMD code from this program.
-- The Haskell version computes four matrix rows at a time, and llama2.c one, which helps it on a single thread.
+- `-O3` keeps additions in order, so only the multiplications use SIMD. `-Ofast` allows reordering them, which makes full use of it.
+- The Haskell version uses the 128-bit SIMD operations that GHC's native code generator supports since 9.12, in [Simd.hs](project/llama2/Simd.hs). LLVM isn't needed. The C build with `-march=native` can use wider ones.
+- Extra threads bring Haskell little here, most likely because memory speed is the limit on the bigger models, and handing work to the threads costs too much on the small one.
 - Start-up isn't included. With the 110M model it takes about 0.3 s in Haskell, which reads the whole file, and less than 0.1 s in C, which maps the file into memory.
 
 `make bench` is a quicker check that simply runs both programs on the 110M model. It uses a single-threaded `./run` executable that you provide, or `C_RUN=/path/to/run`.

@@ -28,6 +28,7 @@ import Data.ByteString.Internal (toForeignPtr)
 import GHC.Conc (getNumProcessors)
 import GHC.IO.Encoding (getFileSystemEncoding)
 import Numeric (readHex)
+import Simd (addScaled, dotProduct)
 import Text.Printf (printf)
 
 newtype StepCount = StepCount Int deriving (Show, Eq, Ord, Num)
@@ -470,68 +471,14 @@ parallelTraverse items action = do
 -- LLM Structure
 --------------------------------------------------------------------------------
 
--- Writes the products of rows [from, to) with the vector into the output.
--- Four rows are computed side by side: each keeps its own running sum, so the
--- CPU can overlap the additions while every sum is still added up in order.
+-- Writes the products of rows [from, to) with the vector into the output
 multiplyRows :: Array2D -> V.Vector Float -> MVectorFloat -> Int -> Int -> IO ()
 multiplyRows (Array2D items rows cols) vec out from to
   | from < 0 || to > rows || rows > MV.length out || cols /= V.length vec || rows * cols > V.length items =
       error "multiplyRows: dimension mismatch"
-  | otherwise = V.unsafeWith items $ \weights -> V.unsafeWith vec $ \input -> do
-      let goRows !row
-            | row + 4 <= to = do
-                sumFour (rowPtr row) (rowPtr (row + 1)) (rowPtr (row + 2)) (rowPtr (row + 3)) row 0 0 0 0 0
-                goRows (row + 4)
-            | row < to = do
-                sumOne (rowPtr row) row 0 0
-                goRows (row + 1)
-            | otherwise = return ()
-
-          rowPtr row = weights `F.advancePtr` (row * cols)
-
-          sumFour :: F.Ptr Float -> F.Ptr Float -> F.Ptr Float -> F.Ptr Float -> Int -> Int -> Float -> Float -> Float -> Float -> IO ()
-          sumFour !r0 !r1 !r2 !r3 !row = go
-            where
-              go !col !a !b !c !d
-                | col + 4 <= cols = do
-                    -- Four columns per iteration, to reduce the loop overhead
-                    x0 <- F.peekElemOff input col
-                    x1 <- F.peekElemOff input (col + 1)
-                    x2 <- F.peekElemOff input (col + 2)
-                    x3 <- F.peekElemOff input (col + 3)
-                    let add !acc !r = do
-                          w0 <- F.peekElemOff r col
-                          w1 <- F.peekElemOff r (col + 1)
-                          w2 <- F.peekElemOff r (col + 2)
-                          w3 <- F.peekElemOff r (col + 3)
-                          return $! acc + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
-                    a' <- add a r0
-                    b' <- add b r1
-                    c' <- add c r2
-                    d' <- add d r3
-                    go (col + 4) a' b' c' d'
-                | col < cols = do
-                    x <- F.peekElemOff input col
-                    let add !acc !r = (\w -> acc + w * x) <$> F.peekElemOff r col
-                    a' <- add a r0
-                    b' <- add b r1
-                    c' <- add c r2
-                    d' <- add d r3
-                    go (col + 1) a' b' c' d'
-                | otherwise = do
-                    MV.unsafeWrite out row a
-                    MV.unsafeWrite out (row + 1) b
-                    MV.unsafeWrite out (row + 2) c
-                    MV.unsafeWrite out (row + 3) d
-
-          sumOne :: F.Ptr Float -> Int -> Int -> Float -> IO ()
-          sumOne !r !row !col !a
-            | col < cols = do
-                x <- F.peekElemOff input col
-                w <- F.peekElemOff r col
-                sumOne r row (col + 1) (a + w * x)
-            | otherwise = MV.unsafeWrite out row a
-      goRows from
+  | otherwise = V.unsafeWith items $ \weights -> V.unsafeWith vec $ \input ->
+      forM_ [from .. to - 1] $ \row ->
+        dotProduct cols (weights `F.advancePtr` (row * cols)) input >>= MV.unsafeWrite out row
 
 -- Vector multiplication by a Matrix, on the calling thread
 matrixVectorMult :: Array2D -> V.Vector Float -> IO (V.Vector Float)
@@ -546,8 +493,8 @@ parallelMatrixVectorMult matrix !vec = do
   pool <- asks workerPool
   liftIO $ do
     let rows = nrows matrix
-        -- A few chunks per worker evens out the load; multiples of 4 suit multiplyRows
-        chunk = max 4 (4 * (rows `div` (16 * poolSize pool)))
+        -- A few chunks per worker evens out the load
+        chunk = max 4 (rows `div` (4 * poolSize pool))
         chunks = (rows + chunk - 1) `div` chunk
     out <- MV.unsafeNew rows
     parallelFor pool chunks $ \i ->
@@ -622,14 +569,10 @@ singleHeadAttention (HeadCache kc vc) (TokenVector qHead) (StepCount stepInt) he
   rawScores <- matrixVectorMult keys qHead
   let !headScores = softmax (V.map (/ scaling) rawScores) sequenceLength
   result <- MV.replicate headDim 0.0
-  forM_ [0 .. sequenceLength - 1] $ \pos -> do
-    let !score = headScores V.! pos
-        !vSlice = V.slice (pos * headDim) headDim vVec
-        go !i = when (i < headDim) $ do
-          acc <- MV.unsafeRead result i
-          MV.unsafeWrite result i (acc + score * V.unsafeIndex vSlice i)
-          go (i + 1)
-    go 0
+  MV.unsafeWith result $ \output ->
+    forM_ [0 .. sequenceLength - 1] $ \pos ->
+      V.unsafeWith (V.slice (pos * headDim) headDim vVec) $ \value ->
+        addScaled headDim (headScores V.! pos) value output
   TokenVector <$> V.unsafeFreeze result
 
 -- One head: QKV projections, rotary encoding, cache update and attention
