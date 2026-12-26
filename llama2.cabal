@@ -46,7 +46,7 @@ executable llama2
     -O2
     -threaded
     -rtsopts
-    "-with-rtsopts=-A16m -qg"
+    "-with-rtsopts=-A4m -qg"
     -haddock
   default-extensions:
     BangPatterns

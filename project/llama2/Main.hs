@@ -1,9 +1,11 @@
 module Main (main) where
 
 import qualified Data.Binary.Get as BG
+import qualified Data.ByteString as SBS
 import qualified Data.ByteString.Lazy as BS
-import qualified Data.Vector.Unboxed as V
-import qualified Data.Vector.Unboxed.Mutable as MV
+import qualified Data.Vector.Storable as V
+import qualified Data.Vector.Storable.Mutable as MV
+import qualified Data.Vector.Unboxed as U
 import qualified Foreign as F
 import qualified Options.Applicative as OA
 import qualified Data.List.NonEmpty as NE
@@ -21,9 +23,9 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import System.IO (hFlush, stdout)
 import Control.Monad (forM_, forM, forever, replicateM, void, when)
 import Data.Bits (shiftL, shiftR, xor, (.&.))
-import Data.ByteString (packCStringLen, useAsCString)
+import Data.ByteString (packCStringLen)
+import Data.ByteString.Internal (toForeignPtr)
 import GHC.Conc (getNumProcessors)
-import GHC.IO (unsafePerformIO)
 import GHC.IO.Encoding (getFileSystemEncoding)
 import Numeric (readHex)
 import Text.Printf (printf)
@@ -112,13 +114,12 @@ instance Array3DOps Array3D where
     vec <- readVector totalSize
     return Array3D {items3D = vec, sizeX = sx, sizeY = sy, sizeZ = sz}
 
+-- The vector shares the memory of the input rather than copying it. The values
+-- are used as they are, so this expects a little-endian machine.
 readVector :: Int -> BG.Get (V.Vector Float)
 readVector count = do
-  byteData <- BG.getByteString (count * 4)
-  return $! unsafePerformIO $ do
-    useAsCString byteData $ \ptr -> do
-      let floatPtr = F.castPtr ptr :: F.Ptr Float
-      V.generateM count (F.peekElemOff floatPtr)
+  (bytes, _, _) <- toForeignPtr <$> BG.getByteString (count * F.sizeOf (0 :: Float))
+  return $! V.unsafeFromForeignPtr0 (F.castForeignPtr bytes) count
 
 -- Data definitions for LLM architecture
 
@@ -185,7 +186,8 @@ main :: IO ()
 main = do
   Options {seed, tokenizerFile, modelFile, temperature, topP, steps,
          threads, prompt} <- OA.execParser $ OA.info (optionsParser OA.<**> OA.helper) OA.fullDesc
-  modelFileContent <- BS.readFile modelFile
+  -- Read strictly, as a single block that the weights can share
+  modelFileContent <- BS.fromStrict <$> SBS.readFile modelFile
   tokenizerFileContent <- BS.readFile tokenizerFile
   runModel modelFileContent tokenizerFileContent (Sampler (realToFrac temperature) (realToFrac topP)) steps threads prompt seed
 
@@ -476,47 +478,61 @@ multiplyRows :: Array2D -> V.Vector Float -> MVectorFloat -> Int -> Int -> IO ()
 multiplyRows (Array2D items rows cols) vec out from to
   | from < 0 || to > rows || rows > MV.length out || cols /= V.length vec || rows * cols > V.length items =
       error "multiplyRows: dimension mismatch"
-  | otherwise = goRows from
-  where
-    goRows !row
-      | row + 4 <= to = four row (row * cols) 0 0 0 0 0
-      | row < to = one row (row * cols) 0 0
-      | otherwise = return ()
+  | otherwise = V.unsafeWith items $ \weights -> V.unsafeWith vec $ \input -> do
+      let goRows !row
+            | row + 4 <= to = do
+                sumFour (rowPtr row) (rowPtr (row + 1)) (rowPtr (row + 2)) (rowPtr (row + 3)) row 0 0 0 0 0
+                goRows (row + 4)
+            | row < to = do
+                sumOne (rowPtr row) row 0 0
+                goRows (row + 1)
+            | otherwise = return ()
 
-    four :: Int -> Int -> Int -> Float -> Float -> Float -> Float -> IO ()
-    four !row !start !col !a !b !c !d
-      | col + 4 <= cols =
-          -- Same sums, four columns per iteration to reduce loop overhead
-          let !x0 = V.unsafeIndex vec col
-              !x1 = V.unsafeIndex vec (col + 1)
-              !x2 = V.unsafeIndex vec (col + 2)
-              !x3 = V.unsafeIndex vec (col + 3)
-              add !acc !i =
-                acc + V.unsafeIndex items i * x0
-                  + V.unsafeIndex items (i + 1) * x1
-                  + V.unsafeIndex items (i + 2) * x2
-                  + V.unsafeIndex items (i + 3) * x3
-              !i0 = start + col
-              !i1 = i0 + cols
-              !i2 = i1 + cols
-              !i3 = i2 + cols
-           in four row start (col + 4) (add a i0) (add b i1) (add c i2) (add d i3)
-      | col < cols =
-          let x = V.unsafeIndex vec col
-              i = start + col
-              at k = V.unsafeIndex items k * x
-           in four row start (col + 1) (a + at i) (b + at (i + cols)) (c + at (i + 2 * cols)) (d + at (i + 3 * cols))
-      | otherwise = do
-          MV.unsafeWrite out row a
-          MV.unsafeWrite out (row + 1) b
-          MV.unsafeWrite out (row + 2) c
-          MV.unsafeWrite out (row + 3) d
-          goRows (row + 4)
+          rowPtr row = weights `F.advancePtr` (row * cols)
 
-    one :: Int -> Int -> Int -> Float -> IO ()
-    one !row !start !col !a
-      | col < cols = one row start (col + 1) (a + V.unsafeIndex items (start + col) * V.unsafeIndex vec col)
-      | otherwise = MV.unsafeWrite out row a >> goRows (row + 1)
+          sumFour :: F.Ptr Float -> F.Ptr Float -> F.Ptr Float -> F.Ptr Float -> Int -> Int -> Float -> Float -> Float -> Float -> IO ()
+          sumFour !r0 !r1 !r2 !r3 !row = go
+            where
+              go !col !a !b !c !d
+                | col + 4 <= cols = do
+                    -- Four columns per iteration, to reduce the loop overhead
+                    x0 <- F.peekElemOff input col
+                    x1 <- F.peekElemOff input (col + 1)
+                    x2 <- F.peekElemOff input (col + 2)
+                    x3 <- F.peekElemOff input (col + 3)
+                    let add !acc !r = do
+                          w0 <- F.peekElemOff r col
+                          w1 <- F.peekElemOff r (col + 1)
+                          w2 <- F.peekElemOff r (col + 2)
+                          w3 <- F.peekElemOff r (col + 3)
+                          return $! acc + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+                    a' <- add a r0
+                    b' <- add b r1
+                    c' <- add c r2
+                    d' <- add d r3
+                    go (col + 4) a' b' c' d'
+                | col < cols = do
+                    x <- F.peekElemOff input col
+                    let add !acc !r = (\w -> acc + w * x) <$> F.peekElemOff r col
+                    a' <- add a r0
+                    b' <- add b r1
+                    c' <- add c r2
+                    d' <- add d r3
+                    go (col + 1) a' b' c' d'
+                | otherwise = do
+                    MV.unsafeWrite out row a
+                    MV.unsafeWrite out (row + 1) b
+                    MV.unsafeWrite out (row + 2) c
+                    MV.unsafeWrite out (row + 3) d
+
+          sumOne :: F.Ptr Float -> Int -> Int -> Float -> IO ()
+          sumOne !r !row !col !a
+            | col < cols = do
+                x <- F.peekElemOff input col
+                w <- F.peekElemOff r col
+                sumOne r row (col + 1) (a + w * x)
+            | otherwise = MV.unsafeWrite out row a
+      goRows from
 
 -- Vector multiplication by a Matrix, on the calling thread
 matrixVectorMult :: Array2D -> V.Vector Float -> IO (V.Vector Float)
@@ -727,13 +743,13 @@ drawIndex threshold weights = min (V.length weights - 1) $
 
 -- Samples from the smallest set of tokens whose total probability exceeds topP
 sampleTopP :: Float -> Float -> V.Vector Float -> Token
-sampleTopP topP coin probabilities = fromIntegral $ fst $ sorted V.! drawIndex (coin * total) kept
+sampleTopP topP coin probabilities = fromIntegral $ fst $ sorted U.! drawIndex (coin * total) kept
   where
     -- Tokens below the cutoff can't be part of the set, so there is no need to sort them
     cutoff = (1 - topP) / fromIntegral (V.length probabilities - 1)
-    sorted = V.fromList $ sortBy (comparing (Down . snd)) $ V.toList $
-      V.filter ((>= cutoff) . snd) $ V.indexed probabilities
-    weights = V.map snd sorted
+    sorted = U.fromList $ sortBy (comparing (Down . snd)) $ U.toList $
+      U.filter ((>= cutoff) . snd) $ U.indexed $ U.convert probabilities
+    weights = U.convert $ U.map snd sorted
     kept = V.take (drawIndex topP weights + 1) weights
     total = V.foldl' (+) 0 kept
 

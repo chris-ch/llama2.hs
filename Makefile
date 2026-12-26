@@ -13,6 +13,7 @@ STEPS       ?= 256
 SEED        ?=
 PROMPT      ?= In that little town
 C_RUN       ?= ./run
+LLAMA2_C    ?= ../llama2.c
 
 RUN_MODEL   := $(or $(MODEL),15M)
 REPRO_MODEL := $(or $(MODEL),42M)
@@ -36,7 +37,7 @@ llama2 = cabal run -v1 -- llama2 --model-file data/stories$(1).bin \
 help: ## Show this help
 	@awk -F ':.*## ' '/^[a-z0-9-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo
-	@echo '  Settings: MODEL=15M|42M|110M TEMPERATURE TOP_P STEPS SEED PROMPT C_RUN'
+	@echo '  Settings: MODEL=15M|42M|110M TEMPERATURE TOP_P STEPS SEED PROMPT C_RUN LLAMA2_C'
 	@echo '  Example:  make run MODEL=110M PROMPT="Once upon a time"'
 
 .PHONY: build
@@ -67,6 +68,11 @@ reproduce: data/stories$(REPRO_MODEL).bin ## Generate a story with a fixed seed 
 
 .PHONY: bench
 bench: bench-c bench-haskell ## Time the C version, then the Haskell one
+
+.PHONY: compare
+compare: build $(MODELS:%=data/stories%.bin) ## Compare with C builds, like for like (LLAMA2_C=/path/to/llama2.c clone)
+	@test -f "$(LLAMA2_C)/run.c" || { echo "$(LLAMA2_C)/run.c not found: clone https://github.com/karpathy/llama2.c and set LLAMA2_C to its path" >&2; exit 1; }
+	python3 bench/compare.py --llama2c "$(LLAMA2_C)" --haskell "$$(cabal list-bin llama2)" $(COMPARE_ARGS)
 
 .PHONY: bench-haskell
 bench-haskell: build data/stories$(BENCH_MODEL).bin ## Time the Haskell version (default 110M, seed 123)
