@@ -3,20 +3,25 @@ module Main (main) where
 import qualified Data.Binary.Get as BG
 import qualified Data.ByteString.Lazy as BS
 import qualified Data.ByteString.Lazy.Char8 as BSC
-import qualified Data.List as DL
 import qualified Data.Vector.Unboxed as V
 import qualified Data.Vector.Unboxed.Mutable as MV
 import qualified Foreign as F
 import qualified Options.Applicative as OA
+import qualified Data.List.NonEmpty as NE
+import qualified Data.Map.Strict as Map
 import qualified System.Random as R
-import Control.Monad.Reader (ReaderT(runReaderT), MonadIO(liftIO), MonadReader(ask))
+import Control.Concurrent (MVar, forkOn, newEmptyMVar, putMVar, setNumCapabilities, takeMVar)
+import Control.Exception (SomeException, throwIO, try)
+import Control.Monad.Reader (ReaderT(runReaderT), MonadIO(liftIO), asks)
 import Control.Monad.State (evalStateT, StateT, get, put )
+import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Maybe (fromMaybe)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Unicode (isSpace)
 import System.IO (hFlush, stdout)
-import Control.Monad (forM_, forM, replicateM)
+import Control.Monad (forM_, forM, forever, replicateM, void, when)
 import Data.ByteString (useAsCString)
+import GHC.Conc (getNumProcessors)
 import GHC.IO (unsafePerformIO)
 import Text.Printf (printf)
 
@@ -29,7 +34,12 @@ newtype Token = Token F.Int32 deriving (Show, Eq, Ord, Num)
 type PromptTokens = [Token]
 
 -- Runtime type alias
-type TransformerResult a = ReaderT ModelConfig (StateT DecoderCache IO) a
+type TransformerResult a = ReaderT Runtime (StateT DecoderCache IO) a
+
+data Runtime = Runtime
+  { modelConfig :: ModelConfig,
+    workerPool :: WorkerPool
+  }
 
 data ModelConfig = ModelConfig
   { modelDim :: Int,
@@ -170,10 +180,10 @@ newtype DecoderCache = DecoderCache
 main :: IO ()
 main = do
   Options {seed, tokenizerFile, modelFile, temperature, steps,
-         prompt} <- OA.execParser $ OA.info (optionsParser OA.<**> OA.helper) OA.fullDesc
+         threads, prompt} <- OA.execParser $ OA.info (optionsParser OA.<**> OA.helper) OA.fullDesc
   modelFileContent <- BS.readFile modelFile
   tokenizerFileContent <- BS.readFile tokenizerFile
-  runModel modelFileContent tokenizerFileContent (realToFrac temperature) steps prompt seed
+  runModel modelFileContent tokenizerFileContent (realToFrac temperature) steps threads prompt seed
 
 --------------------------------------------------------------------------------
 -- Options
@@ -185,6 +195,7 @@ data Options = Options
     modelFile :: FilePath,
     temperature :: Double,
     steps :: Int,
+    threads :: Maybe Int,
     prompt :: Maybe String
   }
 
@@ -197,6 +208,7 @@ optionsParser =
     <*> OA.strOption (OA.long "model-file" <> OA.value "./data/stories15M.bin" <> OA.metavar "MODEL_FILE" <> OA.help "Model binary file")
     <*> OA.option OA.auto (OA.long "temperature" <> OA.value 0.0 <> OA.metavar "TEMPERATURE" <> OA.help "Temperature")
     <*> OA.option OA.auto (OA.long "steps" <> OA.value 256 <> OA.metavar "STEPS" <> OA.help "Number of steps")
+    <*> OA.optional (OA.option OA.auto (OA.long "threads" <> OA.metavar "THREADS" <> OA.help "Number of threads (default: half the logical processors, at most 8)"))
     <*> OA.optional (OA.strArgument (OA.metavar "PROMPT" <> OA.help "Initial prompt"))
 
 --------------------------------------------------------------------------------
@@ -214,8 +226,8 @@ parseModelConfigFile = do
   vocabulary <- readArray2D vocabSize modelDim
   rmsAttWeight <- readArray2D numLayers modelDim :: BG.Get Array2D
   wq <- readArray3D numLayers modelDim modelDim :: BG.Get Array3D
-  wk <- readArray3D numLayers modelDim (numKeyValueHeads * (modelDim `div` numAttentionHeads)) :: BG.Get Array3D
-  wv <- readArray3D numLayers modelDim (numKeyValueHeads * (modelDim `div` numAttentionHeads)) :: BG.Get Array3D
+  wk <- readArray3D numLayers (numKeyValueHeads * (modelDim `div` numAttentionHeads)) modelDim :: BG.Get Array3D
+  wv <- readArray3D numLayers (numKeyValueHeads * (modelDim `div` numAttentionHeads)) modelDim :: BG.Get Array3D
   wo <- readArray3D numLayers modelDim modelDim :: BG.Get Array3D
   rmsFfnWeight' <- readArray2D numLayers modelDim :: BG.Get Array2D
   w1 <- readArray3D numLayers hiddenDim modelDim :: BG.Get Array3D
@@ -227,6 +239,8 @@ parseModelConfigFile = do
 
   let
       headDimension = modelDim `div` numAttentionHeads
+      -- Several attention heads may share the same key/value head
+      keyValueHead headIdx = headIdx `div` (numAttentionHeads `div` numKeyValueHeads)
       -- Construct the Embedding
       modelEmbedding = EmbeddingComponent { vocabulary, rmsFinalWeight }
       -- Construct the parameters for Transformer layers
@@ -235,8 +249,8 @@ parseModelConfigFile = do
           multiHeadAttention = MultiHeadAttentionComponent
                 { heads = [ SingleHeadComponent
                               { wqHead = getHeadArray2D layerIdx headIdx headDimension wq
-                              , wkHead = getHeadArray2D layerIdx (headIdx `div` (numAttentionHeads `div` numKeyValueHeads)) headDimension wk
-                              , wvHead = getHeadArray2D layerIdx headIdx headDimension wv
+                              , wkHead = getHeadArray2D layerIdx (keyValueHead headIdx) headDimension wk
+                              , wvHead = getHeadArray2D layerIdx (keyValueHead headIdx) headDimension wv
                               , rotary = RotaryEncodingComponent { freqCos, freqSin }
                               }
                           | headIdx <- [0..numAttentionHeads - 1]
@@ -270,11 +284,8 @@ getHeadArray2D layerIdx headIdx headDim (Array3D vec _ sizeY sizeZ) =
     startRow = headIdx * headDim
     -- Offset to this layer’s slice:
     layerOffset = layerIdx * sizeY * sizeZ
-    -- Grab each row belonging to this head:
-    newItems = V.concat
-      [ V.slice (layerOffset + (row * ncols)) ncols vec
-      | row <- [startRow .. startRow + headDim - 1]
-      ]
+    -- Rows of a head are contiguous, so this shares the original storage
+    newItems = V.slice (layerOffset + startRow * ncols) (headDim * ncols) vec
   in Array2D { items2D = newItems, nrows = headDim, ncols = ncols }
 
 initDecoderCaches :: ModelConfig -> IO DecoderCache
@@ -315,27 +326,33 @@ tokenizerInit file size prompt = (bpeEncode prompt vocab vocabScores, vocab)
   where
     (vocab, vocabScores) = parseTokens (BS.drop 4 file) size
 
-strLookup :: BS.ByteString -> Vocabulary -> Int
-strLookup occurrence = fromMaybe (-1) . DL.elemIndex occurrence
+type VocabularyIndex = Map.Map BS.ByteString Int
 
-applyBPEMerges :: [Token] -> Vocabulary -> VocabularyScores -> PromptTokens
-applyBPEMerges tokens vocab vocabScores = case findBestPair tokens of
+-- Keeps the first index when a token appears several times
+vocabularyIndex :: Vocabulary -> VocabularyIndex
+vocabularyIndex vocab = Map.fromListWith min (zip vocab [0 ..])
+
+strLookup :: BS.ByteString -> VocabularyIndex -> Int
+strLookup = Map.findWithDefault (-1)
+
+applyBPEMerges :: VocabularyIndex -> [Token] -> Vocabulary -> VocabularyScores -> PromptTokens
+applyBPEMerges vocabIndex tokens vocab vocabScores = case findBestPair tokens of
   Just (bestIndex, bestToken) ->
-    applyBPEMerges (mergePair bestIndex bestToken tokens) vocab vocabScores
+    applyBPEMerges vocabIndex (mergePair bestIndex bestToken tokens) vocab vocabScores
   Nothing ->
     tokens
   where
+    -- The mergeable pair with the highest score, the leftmost one on ties
     findBestPair :: [Token] -> Maybe (Int, Token)
-    findBestPair tokens' = foldr checkPair Nothing (zip [0 ..] (zip tokens' (drop 1 tokens')))
+    findBestPair tokens' = selectBest <$> NE.nonEmpty candidates
       where
-        checkPair :: (Int, (Token, Token)) -> Maybe (Int, Token) -> Maybe (Int, Token)
-        checkPair (count, (Token tokenPrev, Token tokenNext)) acc =
-          case strLookup ((vocab !! fromIntegral tokenPrev) `BS.append` (vocab !! fromIntegral tokenNext)) vocab of
-            pos | pos /= -1 && vocabScores !! pos > bestScore -> Just (count, fromIntegral pos)
-            _ -> acc
-
-        bestScore :: Float
-        bestScore = -1e10
+        candidates =
+          [ (vocabScores !! pos, (count, fromIntegral pos))
+          | (count, Token tokenPrev, Token tokenNext) <- zip3 [0 ..] tokens' (drop 1 tokens'),
+            let pos = strLookup ((vocab !! fromIntegral tokenPrev) `BS.append` (vocab !! fromIntegral tokenNext)) vocabIndex,
+            pos /= -1
+          ]
+        selectBest = snd . foldl1 (\best next -> if fst next > fst best then next else best)
 
     mergePair :: Int -> Token -> [Token] -> [Token]
     mergePair count token tokens' =
@@ -343,25 +360,141 @@ applyBPEMerges tokens vocab vocabScores = case findBestPair tokens of
 
 bpeEncode :: BS.ByteString -> Vocabulary -> VocabularyScores -> PromptTokens
 bpeEncode prompt vocab vocabScores =
-  let initialTokens = map (\byte ->
+  let vocabIndex = vocabularyIndex vocab
+      initialTokens = map (\byte ->
         let byteStr = BS.pack [byte]
-            maybeIdx = DL.elemIndex byteStr vocab
+            maybeIdx = Map.lookup byteStr vocabIndex
         in case maybeIdx of
              Just idx -> fromIntegral idx
              Nothing  -> fromIntegral (fromEnum byte + 3)  -- Fallback to byte + 3
         ) (BS.unpack prompt)
-   in applyBPEMerges initialTokens vocab vocabScores
+   in applyBPEMerges vocabIndex initialTokens vocab vocabScores
+
+--------------------------------------------------------------------------------
+-- Parallelism
+--------------------------------------------------------------------------------
+
+-- Threads kept alive for the whole run, each waiting for its next job
+data WorkerPool = WorkerPool
+  { poolSize :: Int, -- including the calling thread
+    poolJobs :: [MVar (IO ())]
+  }
+
+newWorkerPool :: Int -> IO WorkerPool
+newWorkerPool size = do
+  setNumCapabilities size
+  jobs <- forM [1 .. size - 1] $ \i -> do
+    job <- newEmptyMVar
+    void $ forkOn i $ forever $ do
+      run <- takeMVar job
+      run
+    return job
+  return WorkerPool {poolSize = size, poolJobs = jobs}
+
+-- Runs the action for every index in [0, count), returning once all are done.
+-- Must not be nested. The first failure, if any, is rethrown in the caller.
+parallelFor :: WorkerPool -> Int -> (Int -> IO ()) -> IO ()
+parallelFor WorkerPool {poolJobs} count action = do
+  counter <- newIORef 0
+  let loop = do
+        i <- atomicModifyIORef' counter (\n -> (n + 1, n))
+        when (i < count) $ action i >> loop
+      attempt = try loop :: IO (Either SomeException ())
+  pending <- forM (take (count - 1) poolJobs) $ \job -> do
+    done <- newEmptyMVar
+    putMVar job (attempt >>= putMVar done)
+    return done
+  own <- attempt
+  others <- mapM takeMVar pending
+  either throwIO return $ sequence_ (own : others)
+
+parallelTraverse :: [a] -> (a -> IO b) -> TransformerResult [b]
+parallelTraverse items action = do
+  pool <- asks workerPool
+  liftIO $ do
+    slots <- forM items $ \item -> do
+      slot <- newEmptyMVar
+      return (item, slot)
+    let jobs = Map.fromDistinctAscList (zip [0 ..] slots)
+    parallelFor pool (length slots) $ \i -> do
+      let (item, slot) = jobs Map.! i
+      result <- action item
+      putMVar slot $! result
+    mapM (takeMVar . snd) slots
 
 --------------------------------------------------------------------------------
 -- LLM Structure
 --------------------------------------------------------------------------------
 
--- Vector multiplication by a Matrix
-matrixVectorMult :: Array2D -> V.Vector Float -> V.Vector Float
-matrixVectorMult (Array2D items rows cols) vec = V.generate rows $ \i ->
-      let rowStart = i * cols
-          rowElements = V.slice rowStart cols items
-      in V.sum $ V.zipWith (*) rowElements vec
+-- Writes the products of rows [from, to) with the vector into the output.
+-- Four rows are computed side by side: each keeps its own running sum, so the
+-- CPU can overlap the additions while every sum is still added up in order.
+multiplyRows :: Array2D -> V.Vector Float -> MVectorFloat -> Int -> Int -> IO ()
+multiplyRows (Array2D items rows cols) vec out from to
+  | from < 0 || to > rows || rows > MV.length out || cols /= V.length vec || rows * cols > V.length items =
+      error "multiplyRows: dimension mismatch"
+  | otherwise = goRows from
+  where
+    goRows !row
+      | row + 4 <= to = four row (row * cols) 0 0 0 0 0
+      | row < to = one row (row * cols) 0 0
+      | otherwise = return ()
+
+    four :: Int -> Int -> Int -> Float -> Float -> Float -> Float -> IO ()
+    four !row !start !col !a !b !c !d
+      | col + 4 <= cols =
+          -- Same sums, four columns per iteration to reduce loop overhead
+          let !x0 = V.unsafeIndex vec col
+              !x1 = V.unsafeIndex vec (col + 1)
+              !x2 = V.unsafeIndex vec (col + 2)
+              !x3 = V.unsafeIndex vec (col + 3)
+              add !acc !i =
+                acc + V.unsafeIndex items i * x0
+                  + V.unsafeIndex items (i + 1) * x1
+                  + V.unsafeIndex items (i + 2) * x2
+                  + V.unsafeIndex items (i + 3) * x3
+              !i0 = start + col
+              !i1 = i0 + cols
+              !i2 = i1 + cols
+              !i3 = i2 + cols
+           in four row start (col + 4) (add a i0) (add b i1) (add c i2) (add d i3)
+      | col < cols =
+          let x = V.unsafeIndex vec col
+              i = start + col
+              at k = V.unsafeIndex items k * x
+           in four row start (col + 1) (a + at i) (b + at (i + cols)) (c + at (i + 2 * cols)) (d + at (i + 3 * cols))
+      | otherwise = do
+          MV.unsafeWrite out row a
+          MV.unsafeWrite out (row + 1) b
+          MV.unsafeWrite out (row + 2) c
+          MV.unsafeWrite out (row + 3) d
+          goRows (row + 4)
+
+    one :: Int -> Int -> Int -> Float -> IO ()
+    one !row !start !col !a
+      | col < cols = one row start (col + 1) (a + V.unsafeIndex items (start + col) * V.unsafeIndex vec col)
+      | otherwise = MV.unsafeWrite out row a >> goRows (row + 1)
+
+-- Vector multiplication by a Matrix, on the calling thread
+matrixVectorMult :: Array2D -> V.Vector Float -> IO (V.Vector Float)
+matrixVectorMult matrix vec = do
+  out <- MV.unsafeNew (nrows matrix)
+  multiplyRows matrix vec out 0 (nrows matrix)
+  V.unsafeFreeze out
+
+-- Vector multiplication by a Matrix, shared between the workers
+parallelMatrixVectorMult :: Array2D -> V.Vector Float -> TransformerResult (V.Vector Float)
+parallelMatrixVectorMult matrix !vec = do
+  pool <- asks workerPool
+  liftIO $ do
+    let rows = nrows matrix
+        -- A few chunks per worker evens out the load; multiples of 4 suit multiplyRows
+        chunk = max 4 (4 * (rows `div` (16 * poolSize pool)))
+        chunks = (rows + chunk - 1) `div` chunk
+    out <- MV.unsafeNew rows
+    parallelFor pool chunks $ \i ->
+      multiplyRows matrix vec out (i * chunk) (min rows ((i + 1) * chunk))
+    V.unsafeFreeze out
 
 -- RMS Norm
 rmsNorm :: TokenVector -> V.Vector Float -> TokenVector
@@ -392,34 +525,19 @@ embed embedding (Token tokenCode) = do
     tokenVector = TokenVector $ V.slice rowStart (ncols vocab) (items2D vocab)
   return tokenVector
 
-applyRotation :: RotaryEncodingComponent -> StepCount -> TokenVector -> TransformerResult TokenVector
-applyRotation (RotaryEncodingComponent freqCos freqSin) (StepCount step) inputToken = do
-  network <- ask
-  let
-      cosFrequencies = getRow step freqCos
-      sinFrequencies = getRow step freqSin
-      headDim = headDimension network
-
-  -- Apply rotation per head
-  return $ applyRotaryPositionEncoding headDim cosFrequencies sinFrequencies inputToken
-
-applyRotaryPositionEncoding :: Int -> V.Vector Float -> V.Vector Float -> TokenVector -> TokenVector
-applyRotaryPositionEncoding headDim cosFrequencies sinFrequencies (TokenVector inputVector) = let
-
-  processedPairs = map (\pairIndex ->
-    let realComponent = inputVector V.! pairIndex
-        imagComponent = inputVector V.! (pairIndex + 1)
-        cosValue = cosFrequencies V.! (pairIndex `div` 2)
-        sinValue = sinFrequencies V.! (pairIndex `div` 2)
-        rotatedReal = realComponent * cosValue - imagComponent * sinValue
-        rotatedImag = realComponent * sinValue + imagComponent * cosValue
-    in [(pairIndex, rotatedReal), (pairIndex + 1, rotatedImag)]
-    ) [0, 2 .. headDim - 2]
-
-  updates = concat processedPairs
-  rotated = inputVector V.// updates
-  result = inputVector V.// zip [0..headDim-1] (V.toList rotated)
-  in TokenVector result
+applyRotation :: RotaryEncodingComponent -> StepCount -> TokenVector -> TokenVector
+applyRotation (RotaryEncodingComponent freqCos freqSin) (StepCount step) (TokenVector inputVector) =
+  TokenVector $ V.imap rotate inputVector
+  where
+    cosFrequencies = getRow step freqCos
+    sinFrequencies = getRow step freqSin
+    -- Elements are (real, imaginary) pairs
+    rotate i x
+      | even i = x * cosValue - (inputVector V.! (i + 1)) * sinValue
+      | otherwise = (inputVector V.! (i - 1)) * sinValue + x * cosValue
+      where
+        cosValue = cosFrequencies V.! (i `div` 2)
+        sinValue = sinFrequencies V.! (i `div` 2)
 
 runFeedForward :: FeedForwardNetworkComponent -> TokenVector -> TransformerResult (V.Vector Float)
 runFeedForward feedForwardNetwork inputToken = do
@@ -429,95 +547,69 @@ runFeedForward feedForwardNetwork inputToken = do
     w2 = fW2 feedForwardNetwork
     w3 = fW3 feedForwardNetwork
     TokenVector normalizedInput = rmsNorm inputToken rmsFfnWeights
-    gateOutput' = matrixVectorMult w1 normalizedInput
-    upProjectionOutput' = matrixVectorMult w3 normalizedInput
-    gateOutput = V.map sigmoidLinearUnit gateOutput'
-    feedforwardNetworkOutput' = matrixVectorMult w2 (V.zipWith (*) gateOutput upProjectionOutput')
-  return feedforwardNetworkOutput'
+  gateOutput' <- parallelMatrixVectorMult w1 normalizedInput
+  upProjectionOutput' <- parallelMatrixVectorMult w3 normalizedInput
+  let gateOutput = V.map sigmoidLinearUnit gateOutput'
+  parallelMatrixVectorMult w2 $! V.zipWith (*) gateOutput upProjectionOutput'
 
 -- Per-head attention computation
-singleHeadAttention :: HeadCache -> TokenVector -> StepCount -> Int -> TransformerResult TokenVector
+singleHeadAttention :: HeadCache -> TokenVector -> StepCount -> Int -> IO TokenVector
 singleHeadAttention (HeadCache kc vc) (TokenVector qHead) (StepCount stepInt) headDim = do
-  kVec <- liftIO $ V.unsafeFreeze kc
-  vVec <- liftIO $ V.unsafeFreeze vc
+  -- Safe because everything read from the caches is consumed before returning
+  kVec <- V.unsafeFreeze kc
+  vVec <- V.unsafeFreeze vc
   let scaling = sqrt (fromIntegral headDim :: Float)
       sequenceLength = stepInt + 1
-      rawScores = V.generate sequenceLength $ \pos ->
-        let offset = pos * headDim
-            kSlice = V.slice offset headDim kVec
-            dotProd = V.sum (V.zipWith (*) qHead kSlice)
-        in dotProd / scaling
-      softValues = softmax rawScores sequenceLength
-      headScores = V.toList softValues
-      zeroVec = V.replicate headDim 0.0
-      addScaled acc pos =
-        let offset = pos * headDim
-            vSlice = V.slice offset headDim vVec
-            score = headScores !! pos
-            scaled = V.map (* score) vSlice
-        in V.zipWith (+) acc scaled
-      result = DL.foldl' addScaled zeroVec [0 .. sequenceLength - 1]
-  return $ TokenVector result
+      keys = Array2D {items2D = kVec, nrows = sequenceLength, ncols = headDim}
+  rawScores <- matrixVectorMult keys qHead
+  let !headScores = softmax (V.map (/ scaling) rawScores) sequenceLength
+  result <- MV.replicate headDim 0.0
+  forM_ [0 .. sequenceLength - 1] $ \pos -> do
+    let !score = headScores V.! pos
+        !vSlice = V.slice (pos * headDim) headDim vVec
+        go !i = when (i < headDim) $ do
+          acc <- MV.unsafeRead result i
+          MV.unsafeWrite result i (acc + score * V.unsafeIndex vSlice i)
+          go (i + 1)
+    go 0
+  TokenVector <$> V.unsafeFreeze result
 
--- QKV per head
-runSingleHeadQKV :: SingleHeadComponent -> TokenVector -> TransformerResult (TokenVector, TokenVector, TokenVector)
-runSingleHeadQKV headComp (TokenVector normalizedInput) = do
-  let q = matrixVectorMult (wqHead headComp) normalizedInput
-      k = matrixVectorMult (wkHead headComp) normalizedInput
-      v = matrixVectorMult (wvHead headComp) normalizedInput
-  return (TokenVector q, TokenVector k, TokenVector v)
-
--- Rotary application
-applyRotaryToHead :: SingleHeadComponent -> StepCount -> (TokenVector , TokenVector ) -> TransformerResult (TokenVector , TokenVector )
-applyRotaryToHead headComp step (q, k) = do
-  let rot = rotary headComp
-  q' <- applyRotation rot step q
-  k' <- applyRotation rot step k
-  return (q', k')
+-- One head: QKV projections, rotary encoding, cache update and attention
+runHead :: SingleHeadComponent -> HeadCache -> StepCount -> Int -> TokenVector -> IO TokenVector
+runHead headComp headCache step headDim (TokenVector normalizedInput) = do
+  q <- matrixVectorMult (wqHead headComp) normalizedInput
+  k <- matrixVectorMult (wkHead headComp) normalizedInput
+  v <- matrixVectorMult (wvHead headComp) normalizedInput
+  let rotated = applyRotation (rotary headComp) step . TokenVector
+      !q' = rotated q
+  updateCache (headKeyCache headCache) step headDim (rotated k)
+  updateCache (headValueCache headCache) step headDim (TokenVector v)
+  singleHeadAttention headCache q' step headDim
 
 -- Per-head cache update
-updateCache :: MVectorFloat -> StepCount -> Int -> TokenVector -> TransformerResult ()
-updateCache cache (StepCount step) headDim (TokenVector slice) = do
-  let offset = step * headDim
-  hsm <- V.thaw slice
-  liftIO $ MV.copy (MV.slice offset headDim cache) hsm
+updateCache :: MVectorFloat -> StepCount -> Int -> TokenVector -> IO ()
+updateCache cache (StepCount step) headDim (TokenVector slice) =
+  V.copy (MV.slice (step * headDim) headDim cache) slice
 
 runLayer :: MultiHeadAttentionComponent -> FeedForwardNetworkComponent -> LayerAttentionCache -> TokenVector -> StepCount -> TransformerResult (TokenVector, LayerAttentionCache)
 runLayer mha feedForwardNetwork layerCache inputToken step = do
-  network <- ask
+  network <- asks modelConfig
   let rmsWeights = rmsAtt mha
-      normalizedInput = rmsNorm inputToken rmsWeights
-      outputProjectionWeights = mWo mha
+      !normalizedInput = rmsNorm inputToken rmsWeights
       headDim = headDimension network
 
-  -- Compute per-head QKV (rotated Q/K)
-  qkvList <- forM (heads mha) $ \headComp -> do
-    (q, k, v) <- runSingleHeadQKV headComp normalizedInput
-    (q', k') <- applyRotaryToHead headComp step (q, k)
-    return (q', k', v)
-
-  let (qList, _, _) = unzip3 qkvList
-
-  -- Update per-head caches
-  let headCaches = multiHeadCache layerCache
-  forM_ (zip headCaches qkvList) $ \(hc, (_, k', v')) -> do
-    let (HeadCache kc vc) = hc
-    updateCache kc step headDim k'
-    updateCache vc step headDim v'
-    return ()
-
-  -- Compute per-head attention outputs
-  headOutputs <- forM (zip qList headCaches) $ \(qHead, hc) ->
-    singleHeadAttention hc qHead step headDim
+  headOutputs <- parallelTraverse (zip (heads mha) (multiHeadCache layerCache)) $ \(headComp, headCache) ->
+    runHead headComp headCache step headDim normalizedInput
 
   let multiHeadOut = V.concat [vec | TokenVector vec <- headOutputs]
-      attentionDelta = matrixVectorMult outputProjectionWeights multiHeadOut
+  attentionDelta <- parallelMatrixVectorMult (mWo mha) multiHeadOut
+  let
       TokenVector inputVector = inputToken
-      tokenAfterAttention = V.zipWith (+) inputVector attentionDelta
+      !tokenAfterAttention = V.zipWith (+) inputVector attentionDelta
 
   -- Apply FFN
   ffnOut <- runFeedForward feedForwardNetwork (TokenVector tokenAfterAttention)
-  let finalToken = V.zipWith (+) tokenAfterAttention ffnOut
+  let !finalToken = V.zipWith (+) tokenAfterAttention ffnOut
 
   return (TokenVector finalToken, layerCache)
 
@@ -539,12 +631,7 @@ transformerLogits dec tokenVector = do
       vocab = vocabulary (modelEmbedding dec)
       rmsWeight = rmsFinalWeight (modelEmbedding dec)
       TokenVector tokenWithRms = rmsNorm tokenVector rmsWeight
-      logits = V.generate (nrows vocab) $ \row ->
-        let start = row * ncols vocab
-            end = start + ncols vocab
-            dot = sum [(items2D vocab V.! i) * (tokenWithRms V.! (i - start)) | i <- [start .. end - 1]]
-         in dot
-  return $ TokenVector logits
+  TokenVector <$> parallelMatrixVectorMult vocab tokenWithRms
 
 --------------------------------------------------------------------------------
 -- Transformer runtime
@@ -553,7 +640,7 @@ transformerLogits dec tokenVector = do
 -- Transformer step
 transformer :: Token -> StepCount -> TransformerResult TokenVector
 transformer inputTokenCode stepCount = do
-  network <- ask
+  network <- asks modelConfig
   decoderCache <- get
   let
     dec = decoder network
@@ -576,7 +663,7 @@ drawSample randomSeed probabilities = do
 
 generateNextToken :: StepCount -> PromptTokens -> Float -> Vocabulary -> Token -> Int -> TransformerResult (BS.ByteString, Token)
 generateNextToken timestep promptTokens temperature vocab tokenCode seedValue = do
-  network <- ask
+  network <- asks modelConfig
   TokenVector logits <- transformer tokenCode timestep
   let StepCount step = timestep
   Token nextToken <-
@@ -597,7 +684,7 @@ generateNextToken timestep promptTokens temperature vocab tokenCode seedValue = 
 
 generateTokens :: StepCount -> PromptTokens -> Float -> Vocabulary -> Int -> TransformerResult ([BS.ByteString], StepCount)
 generateTokens maxSteps promptTokens temperature vocab seedValue = do
-  network <- ask
+  network <- asks modelConfig
   go network (StepCount 0) [] 1
   where
     go network timestep result token
@@ -608,8 +695,10 @@ generateTokens maxSteps promptTokens temperature vocab seedValue = do
           liftIO $ hFlush stdout
           go network (timestep + StepCount 1) (result ++ [tokenStr]) nextToken
 
-runModel :: BS.ByteString -> BS.ByteString -> Float -> Int -> Maybe String -> Maybe Int -> IO ()
-runModel modelFileContent tokenizerFileContent temperature steps prompt seed = do
+runModel :: BS.ByteString -> BS.ByteString -> Float -> Int -> Maybe Int -> Maybe String -> Maybe Int -> IO ()
+runModel modelFileContent tokenizerFileContent temperature steps threads prompt seed = do
+  processors <- getNumProcessors
+  pool <- newWorkerPool $ max 1 $ fromMaybe (min 8 (processors `div` 2)) threads
   currentTime <- getPOSIXTime
   let
     seedValue = fromMaybe (round currentTime) seed
@@ -621,11 +710,11 @@ runModel modelFileContent tokenizerFileContent temperature steps prompt seed = d
   attentionKV <- initDecoderCaches config
   putStrLn "<s>"
   startTime <- getPOSIXTime
-  (_, StepCount countTokens) <- evalStateT (runReaderT (generateTokens (StepCount steps) promptTokens temperature vocab seedValue) config) attentionKV
+  (_, StepCount countTokens) <- evalStateT (runReaderT (generateTokens (StepCount steps) promptTokens temperature vocab seedValue) (Runtime config pool)) attentionKV
   endTime <- getPOSIXTime
-  let duration :: Integer
-      duration = round (endTime - startTime)
-      tokensPerSec :: Float
-      tokensPerSec = fromIntegral countTokens / fromIntegral duration
-  printf "\nduration: %ds - (%.02f tokens/s)\n" duration tokensPerSec
+  let duration :: Double
+      duration = realToFrac (endTime - startTime)
+      tokensPerSec :: Double
+      tokensPerSec = fromIntegral countTokens / duration
+  printf "\nduration: %.2fs - (%.02f tokens/s)\n" duration tokensPerSec
   return ()

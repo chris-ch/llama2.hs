@@ -28,6 +28,7 @@ executable llama2
   build-depends: base,
     binary,
     bytestring,
+    containers,
     mtl,
     optparse-applicative,
     random,
@@ -45,6 +46,8 @@ executable llama2
     -Wredundant-constraints
     -O2
     -threaded
+    -rtsopts
+    "-with-rtsopts=-A16m -qg"
     -haddock
   default-extensions:
     BangPatterns
