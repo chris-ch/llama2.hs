@@ -1,7 +1,7 @@
 cabal-version:  3.4
 
 name:           llama2
-version:        0.1.0.0
+version:        1.0.0.0
 description:    Please see the README on GitHub at <https://github.com/chris-ch/llama2.hs#readme>
 homepage:       https://github.com/chris-ch/llama2.hs#readme
 bug-reports:    https://github.com/chris-ch/llama2.hs/issues

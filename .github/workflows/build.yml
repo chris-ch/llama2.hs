@@ -1,0 +1,76 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # An older release, so that the binary also runs on older Linux systems
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: haskell-actions/setup@v2
+        id: haskell
+        with:
+          ghc-version: "9.12.4"
+          cabal-version: "3.16.1.0"
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.haskell.outputs.cabal-store }}
+          key: ${{ runner.os }}-ghc-9.12.4-${{ hashFiles('cabal.project.freeze', 'llama2.cabal') }}
+
+      - name: Build
+        run: cabal build
+
+      - uses: actions/cache@v6
+        with:
+          path: data/stories15M.bin
+          key: stories15M
+
+      - name: Write the same story as llama2.c
+        run: |
+          make model MODEL=15M
+          git clone --depth 1 https://github.com/karpathy/llama2.c "$RUNNER_TEMP/llama2.c"
+          gcc -O3 -o "$RUNNER_TEMP/run" "$RUNNER_TEMP/llama2.c/run.c" -lm
+          bench/same_story.sh "$(cabal list-bin llama2)" "$RUNNER_TEMP/run"
+
+      - name: Package
+        run: |
+          name=llama2-hs-linux-x86_64
+          mkdir -p "$name/data"
+          cp "$(cabal list-bin llama2)" README.md LICENSE "$name"
+          cp data/tokenizer.bin "$name/data"
+          strip "$name/llama2"
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-binary
+          path: llama2-hs-linux-x86_64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binary
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" llama2-hs-linux-x86_64.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "llama2.hs $GITHUB_REF_NAME"

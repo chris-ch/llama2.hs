@@ -1,16 +1,38 @@
-## llama2.hs
+# llama2.hs
 
 <p align="center">
   <img src="assets/llama_cute.jpg" width="300" height="300" alt="Cute Llama">
 </p>
 
-Have you ever wanted to inference a baby [Llama 2](https://ai.meta.com/llama/) model in pure Haskell? No? Well, now you can!
+<p align="center">
+  <a href="https://github.com/chris-ch/llama2.hs/actions/workflows/build.yml"><img src="https://github.com/chris-ch/llama2.hs/actions/workflows/build.yml/badge.svg?branch=master" alt="Build"></a>
+</p>
 
-This is a fork of Andrej Karpathy's [llama2.c](https://github.com/karpathy/llama2.c), implemented in pure [Haskell](https://haskell.org).
+Have you ever wanted to inference a baby [Llama 2](https://ai.meta.com/llama/) model in pure [Haskell](https://haskell.org)? No? Well, now you can!
 
-Thanks to GitHub [codespaces](https://github.com/codespaces) you don't even need to have a Haskell compiler installed on your computer. Simply create a new Code Space pointing to this repo, and you will get a brand new remote machine with all the tooling already installed and accessible directly from your browser. All you need is a coffee machine nearby, because downloading all the Haskell libraries takes several minutes the first time you launch the executable.
+This is a Haskell port of Andrej Karpathy's [llama2.c](https://github.com/karpathy/llama2.c):
+
+- **One file.** The whole program is in [Main.hs](project/llama2/Main.hs): tokenizer, transformer, sampling and threads.
+- **Pure Haskell.** It has no C code of its own and doesn't need LLVM. The SIMD code comes from GHC's native code generator.
+- **Fast.** On one thread it reaches 74–85% of the speed of llama2.c built with `gcc -Ofast -march=native`, and is several times faster than with `gcc -O3`. See the [figures](#testing-performance).
+- **Same stories.** With the same settings and seed, it writes the same text as llama2.c. This is checked on every change.
+
+## Try it without installing Haskell
+
+On Linux (x86-64), download the [latest release](https://github.com/chris-ch/llama2.hs/releases/latest) and a model:
+
+```shell
+curl -L https://github.com/chris-ch/llama2.hs/releases/latest/download/llama2-hs-linux-x86_64.tar.gz | tar -xz
+cd llama2-hs-linux-x86_64
+curl -L -o data/stories15M.bin https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+./llama2 --temperature 0.8 "In that little town"
+```
+
+You can also use GitHub [Codespaces](https://github.com/codespaces): create a codespace from this repository, and you get a remote machine with all the tools installed, accessible from your browser. Have a coffee ready, because downloading the Haskell libraries takes several minutes the first time.
 
 ## Quick start
+
+To build it yourself, you need GHC 9.12 or later and cabal, which you can install with [GHCup](https://www.haskell.org/ghcup/).
 
 The [Makefile](Makefile) has shortcuts for everything below. Run `make` to list them:
 
