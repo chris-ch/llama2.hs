@@ -2,27 +2,30 @@ module Main (main) where
 
 import qualified Data.Binary.Get as BG
 import qualified Data.ByteString.Lazy as BS
-import qualified Data.ByteString.Lazy.Char8 as BSC
 import qualified Data.Vector.Unboxed as V
 import qualified Data.Vector.Unboxed.Mutable as MV
 import qualified Foreign as F
 import qualified Options.Applicative as OA
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
-import qualified System.Random as R
+import qualified GHC.Foreign as GF
 import Control.Concurrent (MVar, forkOn, newEmptyMVar, putMVar, setNumCapabilities, takeMVar)
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad.Reader (ReaderT(runReaderT), MonadIO(liftIO), asks)
 import Control.Monad.State (evalStateT, StateT, get, put )
 import Data.IORef (atomicModifyIORef', newIORef)
+import Data.List (sortBy)
 import Data.Maybe (fromMaybe)
+import Data.Ord (Down(Down), comparing)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import GHC.Unicode (isSpace)
 import System.IO (hFlush, stdout)
 import Control.Monad (forM_, forM, forever, replicateM, void, when)
-import Data.ByteString (useAsCString)
+import Data.Bits (shiftL, shiftR, xor, (.&.))
+import Data.ByteString (packCStringLen, useAsCString)
 import GHC.Conc (getNumProcessors)
 import GHC.IO (unsafePerformIO)
+import GHC.IO.Encoding (getFileSystemEncoding)
+import Numeric (readHex)
 import Text.Printf (printf)
 
 newtype StepCount = StepCount Int deriving (Show, Eq, Ord, Num)
@@ -121,7 +124,8 @@ readVector count = do
 
 data EmbeddingComponent = EmbeddingComponent
   { vocabulary :: Array2D,
-    rmsFinalWeight :: V.Vector Float
+    rmsFinalWeight :: V.Vector Float,
+    classifier :: Array2D -- output weights, often the same as the vocabulary
   } deriving (Show)
 
 data RotaryEncodingComponent = RotaryEncodingComponent
@@ -179,11 +183,11 @@ newtype DecoderCache = DecoderCache
 
 main :: IO ()
 main = do
-  Options {seed, tokenizerFile, modelFile, temperature, steps,
+  Options {seed, tokenizerFile, modelFile, temperature, topP, steps,
          threads, prompt} <- OA.execParser $ OA.info (optionsParser OA.<**> OA.helper) OA.fullDesc
   modelFileContent <- BS.readFile modelFile
   tokenizerFileContent <- BS.readFile tokenizerFile
-  runModel modelFileContent tokenizerFileContent (realToFrac temperature) steps threads prompt seed
+  runModel modelFileContent tokenizerFileContent (Sampler (realToFrac temperature) (realToFrac topP)) steps threads prompt seed
 
 --------------------------------------------------------------------------------
 -- Options
@@ -194,6 +198,7 @@ data Options = Options
     tokenizerFile :: FilePath,
     modelFile :: FilePath,
     temperature :: Double,
+    topP :: Double,
     steps :: Int,
     threads :: Maybe Int,
     prompt :: Maybe String
@@ -203,11 +208,12 @@ data Options = Options
 optionsParser :: OA.Parser Options
 optionsParser =
   Options
-    <$> OA.optional (OA.option OA.auto (OA.long "seed" <> OA.help "Seed for debugging"))
+    <$> OA.optional (OA.option OA.auto (OA.long "seed" <> OA.help "Positive seed, for reproducible output (default: current time)"))
     <*> OA.strOption (OA.long "tokenizer-file" <> OA.value "./data/tokenizer.bin" <> OA.help "Tokenizer binary file")
     <*> OA.strOption (OA.long "model-file" <> OA.value "./data/stories15M.bin" <> OA.metavar "MODEL_FILE" <> OA.help "Model binary file")
     <*> OA.option OA.auto (OA.long "temperature" <> OA.value 0.0 <> OA.metavar "TEMPERATURE" <> OA.help "Temperature")
-    <*> OA.option OA.auto (OA.long "steps" <> OA.value 256 <> OA.metavar "STEPS" <> OA.help "Number of steps")
+    <*> OA.option OA.auto (OA.long "top-p" <> OA.value 0.9 <> OA.metavar "TOP_P" <> OA.help "Sample among the likeliest tokens that add up to this probability (default: 0.9, 1 to disable)")
+    <*> OA.option OA.auto (OA.long "steps" <> OA.value 256 <> OA.metavar "STEPS" <> OA.help "Number of steps, limited to what the model supports (default: 256, 0 for the maximum)")
     <*> OA.optional (OA.option OA.auto (OA.long "threads" <> OA.metavar "THREADS" <> OA.help "Number of threads (default: half the logical processors, at most 8)"))
     <*> OA.optional (OA.strArgument (OA.metavar "PROMPT" <> OA.help "Initial prompt"))
 
@@ -221,7 +227,9 @@ parseModelConfigFile = do
   numLayers <- fromIntegral <$> BG.getInt32le
   numAttentionHeads <- fromIntegral <$> BG.getInt32le
   numKeyValueHeads <- fromIntegral <$> BG.getInt32le
-  vocabSize <- abs . fromIntegral <$> BG.getInt32le
+  -- A negative vocabulary size means that the model has its own classifier weights
+  signedVocabSize <- fromIntegral <$> BG.getInt32le
+  let vocabSize = abs signedVocabSize
   seqLen <- fromIntegral <$> BG.getInt32le
   vocabulary <- readArray2D vocabSize modelDim
   rmsAttWeight <- readArray2D numLayers modelDim :: BG.Get Array2D
@@ -236,13 +244,14 @@ parseModelConfigFile = do
   rmsFinalWeight <- readVector modelDim
   freqCos <- readArray2D seqLen ((modelDim `div` numAttentionHeads) `div` 2)
   freqSin <- readArray2D seqLen ((modelDim `div` numAttentionHeads) `div` 2)
+  classifier <- if signedVocabSize < 0 then readArray2D vocabSize modelDim else return vocabulary
 
   let
       headDimension = modelDim `div` numAttentionHeads
       -- Several attention heads may share the same key/value head
       keyValueHead headIdx = headIdx `div` (numAttentionHeads `div` numKeyValueHeads)
       -- Construct the Embedding
-      modelEmbedding = EmbeddingComponent { vocabulary, rmsFinalWeight }
+      modelEmbedding = EmbeddingComponent { vocabulary, rmsFinalWeight, classifier }
       -- Construct the parameters for Transformer layers
       modelLayers =
         [ TransformerLayerComponent {
@@ -358,17 +367,51 @@ applyBPEMerges vocabIndex tokens vocab vocabScores = case findBestPair tokens of
     mergePair count token tokens' =
       take count tokens' ++ [token] ++ drop (count + 2) tokens'
 
+-- Encodes the prompt, after a leading space like the reference tokenizer
 bpeEncode :: BS.ByteString -> Vocabulary -> VocabularyScores -> PromptTokens
-bpeEncode prompt vocab vocabScores =
-  let vocabIndex = vocabularyIndex vocab
-      initialTokens = map (\byte ->
-        let byteStr = BS.pack [byte]
-            maybeIdx = Map.lookup byteStr vocabIndex
-        in case maybeIdx of
-             Just idx -> fromIntegral idx
-             Nothing  -> fromIntegral (fromEnum byte + 3)  -- Fallback to byte + 3
-        ) (BS.unpack prompt)
-   in applyBPEMerges vocabIndex initialTokens vocab vocabScores
+bpeEncode prompt vocab vocabScores
+  | BS.null prompt = []
+  | otherwise = applyBPEMerges vocabIndex (concatMap encodeCharacter (" " : utf8Characters prompt)) vocab vocabScores
+  where
+    vocabIndex = vocabularyIndex vocab
+    -- Characters missing from the vocabulary are encoded byte by byte: the
+    -- byte tokens come right after <unk>, <s> and </s>
+    encodeCharacter character = case Map.lookup character vocabIndex of
+      Just idx -> [fromIntegral idx]
+      Nothing -> [fromIntegral byte + 3 | byte <- BS.unpack character]
+
+-- Splits after each complete UTF-8 character (at most 4 bytes)
+utf8Characters :: BS.ByteString -> [BS.ByteString]
+utf8Characters bytes
+  | BS.null bytes = []
+  | otherwise = character : utf8Characters rest
+  where
+    isContinuation byte = byte .&. 0xC0 == 0x80
+    continuation = BS.takeWhile isContinuation (BS.take 3 (BS.drop 1 bytes))
+    (character, rest) = BS.splitAt (1 + BS.length continuation) bytes
+
+-- Text to print for a token, given the previous one
+decodeToken :: Vocabulary -> Token -> Token -> BS.ByteString
+decodeToken vocab previous (Token token) = case rawByte piece of
+  Just byte
+    | isControl byte -> ""
+    | otherwise -> BS.singleton byte
+  Nothing -> piece
+  where
+    word = vocab !! fromIntegral token
+    -- The space added in front of the text is not part of it
+    piece
+      | previous == 1 = fromMaybe word (BS.stripPrefix " " word)
+      | otherwise = word
+    isControl byte = (byte < 0x20 && (byte < 0x09 || byte > 0x0D)) || byte == 0x7F
+
+-- Some tokens stand for a single byte and are spelled like <0x0A>
+rawByte :: BS.ByteString -> Maybe F.Word8
+rawByte piece = do
+  digits <- BS.stripPrefix "<0x" piece >>= BS.stripSuffix ">"
+  case readHex (map (toEnum . fromEnum) (BS.unpack digits)) of
+    [(byte, "")] | BS.length digits == 2 -> Just byte
+    _ -> Nothing
 
 --------------------------------------------------------------------------------
 -- Parallelism
@@ -628,10 +671,9 @@ runLayers [] (_ : _) _ _ = fail "Mismatch: Empty layers but non-empty caches"
 transformerLogits :: TransformerDecoderComponent -> TokenVector -> TransformerResult TokenVector
 transformerLogits dec tokenVector = do
   let
-      vocab = vocabulary (modelEmbedding dec)
       rmsWeight = rmsFinalWeight (modelEmbedding dec)
       TokenVector tokenWithRms = rmsNorm tokenVector rmsWeight
-  TokenVector <$> parallelMatrixVectorMult vocab tokenWithRms
+  TokenVector <$> parallelMatrixVectorMult (classifier (modelEmbedding dec)) tokenWithRms
 
 --------------------------------------------------------------------------------
 -- Transformer runtime
@@ -652,65 +694,95 @@ transformer inputTokenCode stepCount = do
   -- Classifier into logits
   transformerLogits dec outputTokenVector
 
--- Sampling
-drawSample :: Int -> V.Vector Float -> IO Token
-drawSample randomSeed probabilities = do
-  let gen = R.mkStdGen randomSeed
-      (randomValue, _) = R.random gen :: (Float, R.StdGen)
-      cumulativeDistribution = V.scanl1 (+) probabilities
-      selectedIndex = V.length (V.takeWhile (< randomValue) cumulativeDistribution)
-  return $ fromIntegral (min selectedIndex (V.length probabilities - 1))
+-- Sampling, with the same algorithms and random numbers as llama2.c
+data Sampler = Sampler
+  { samplerTemperature :: Float,
+    samplerTopP :: Float
+  }
 
-generateNextToken :: StepCount -> PromptTokens -> Float -> Vocabulary -> Token -> Int -> TransformerResult (BS.ByteString, Token)
-generateNextToken timestep promptTokens temperature vocab tokenCode seedValue = do
-  network <- asks modelConfig
+newtype RandomState = RandomState F.Word64
+
+-- Random number in [0, 1), from the xorshift* generator
+nextRandom :: RandomState -> (Float, RandomState)
+nextRandom (RandomState s0) = (fromIntegral (output `shiftR` 8) / 16777216, RandomState s3)
+  where
+    s1 = s0 `xor` (s0 `shiftR` 12)
+    s2 = s1 `xor` (s1 `shiftL` 25)
+    s3 = s2 `xor` (s2 `shiftR` 27)
+    output = fromIntegral ((s3 * 0x2545F4914F6CDD1D) `shiftR` 32) :: F.Word32
+
+sampleToken :: Sampler -> RandomState -> V.Vector Float -> (Token, RandomState)
+sampleToken Sampler {samplerTemperature = temperature, samplerTopP = topP} random logits
+  | temperature == 0.0 = (fromIntegral (V.maxIndex logits), random)
+  | topP <= 0 || topP >= 1 = (fromIntegral (drawIndex coin probabilities), random')
+  | otherwise = (sampleTopP topP coin probabilities, random')
+  where
+    probabilities = softmax (V.map (/ temperature) logits) (V.length logits)
+    (coin, random') = nextRandom random
+
+-- First index where the cumulative weight exceeds the threshold
+drawIndex :: Float -> V.Vector Float -> Int
+drawIndex threshold weights = min (V.length weights - 1) $
+  V.length $ V.takeWhile (<= threshold) $ V.scanl1' (+) weights
+
+-- Samples from the smallest set of tokens whose total probability exceeds topP
+sampleTopP :: Float -> Float -> V.Vector Float -> Token
+sampleTopP topP coin probabilities = fromIntegral $ fst $ sorted V.! drawIndex (coin * total) kept
+  where
+    -- Tokens below the cutoff can't be part of the set, so there is no need to sort them
+    cutoff = (1 - topP) / fromIntegral (V.length probabilities - 1)
+    sorted = V.fromList $ sortBy (comparing (Down . snd)) $ V.toList $
+      V.filter ((>= cutoff) . snd) $ V.indexed probabilities
+    weights = V.map snd sorted
+    kept = V.take (drawIndex topP weights + 1) weights
+    total = V.foldl' (+) 0 kept
+
+generateNextToken :: StepCount -> PromptTokens -> Sampler -> Token -> RandomState -> TransformerResult (Token, RandomState)
+generateNextToken timestep promptTokens sampler tokenCode random = do
   TokenVector logits <- transformer tokenCode timestep
   let StepCount step = timestep
-  Token nextToken <-
-    if step < length promptTokens
-      then return (promptTokens !! step)
-      else
-        if temperature == 0.0
-          then return $ fromIntegral (V.maxIndex logits)
-          else do
-            liftIO $ drawSample seedValue $ softmax (V.map (/ temperature) logits) (vocabSize network)
-  let word = vocab !! fromIntegral nextToken :: BS.ByteString
-      firstChar = BSC.head word :: Char
-      tokenStr =
-        if tokenCode == 1 && isSpace firstChar
-          then BSC.tail (vocab !! fromIntegral nextToken)
-          else vocab !! fromIntegral nextToken
-  return (tokenStr, Token nextToken)
+  return $ case drop step promptTokens of
+    promptToken : _ -> (promptToken, random)
+    [] -> sampleToken sampler random logits
 
-generateTokens :: StepCount -> PromptTokens -> Float -> Vocabulary -> Int -> TransformerResult ([BS.ByteString], StepCount)
-generateTokens maxSteps promptTokens temperature vocab seedValue = do
-  network <- asks modelConfig
-  go network (StepCount 0) [] 1
+-- Prints the generated text and returns the number of steps
+generateTokens :: StepCount -> PromptTokens -> Sampler -> Vocabulary -> RandomState -> TransformerResult StepCount
+generateTokens maxSteps promptTokens sampler vocab = go (StepCount 0) 1
   where
-    go network timestep result token
-      | timestep >= maxSteps || (timestep /= StepCount 0 && token == 1) = return (result, timestep)
+    go timestep token random
+      | timestep >= maxSteps || (timestep /= StepCount 0 && token == 1) = return timestep
       | otherwise = do
-          (tokenStr, nextToken) <- generateNextToken timestep promptTokens temperature vocab token seedValue
-          liftIO $ putStr $ BSC.unpack tokenStr
+          (nextToken, random') <- generateNextToken timestep promptTokens sampler token random
+          liftIO $ BS.putStr $ decodeToken vocab token nextToken
           liftIO $ hFlush stdout
-          go network (timestep + StepCount 1) (result ++ [tokenStr]) nextToken
+          go (timestep + StepCount 1) nextToken random'
 
-runModel :: BS.ByteString -> BS.ByteString -> Float -> Int -> Maybe Int -> Maybe String -> Maybe Int -> IO ()
-runModel modelFileContent tokenizerFileContent temperature steps threads prompt seed = do
+-- The exact bytes given on the command line, whatever the locale
+argumentBytes :: String -> IO BS.ByteString
+argumentBytes argument = do
+  encoding <- getFileSystemEncoding
+  BS.fromStrict <$> GF.withCStringLen encoding argument packCStringLen
+
+runModel :: BS.ByteString -> BS.ByteString -> Sampler -> Int -> Maybe Int -> Maybe String -> Maybe Int -> IO ()
+runModel modelFileContent tokenizerFileContent sampler steps threads prompt seed = do
   processors <- getNumProcessors
   pool <- newWorkerPool $ max 1 $ fromMaybe (min 8 (processors `div` 2)) threads
   currentTime <- getPOSIXTime
+  promptBytes <- argumentBytes (fromMaybe "" prompt)
   let
-    seedValue = fromMaybe (round currentTime) seed
+    -- The generator would only produce zeros from a zero seed
+    seedValue = case seed of
+      Just value | value > 0 -> fromIntegral value
+      _ -> round currentTime
     initModel :: BS.ByteString -> ModelConfig
     initModel = BG.runGet parseModelConfigFile
     config = initModel modelFileContent
-    prompt' = fromMaybe "" prompt
-    (promptTokens, vocab) = tokenizerInit tokenizerFileContent (vocabSize config) (BSC.pack prompt')
+    maxSteps = if steps <= 0 then seqLen config else min steps (seqLen config)
+    (promptTokens, vocab) = tokenizerInit tokenizerFileContent (vocabSize config) promptBytes
   attentionKV <- initDecoderCaches config
   putStrLn "<s>"
   startTime <- getPOSIXTime
-  (_, StepCount countTokens) <- evalStateT (runReaderT (generateTokens (StepCount steps) promptTokens temperature vocab seedValue) (Runtime config pool)) attentionKV
+  StepCount countTokens <- evalStateT (runReaderT (generateTokens (StepCount maxSteps) promptTokens sampler vocab (RandomState seedValue)) (Runtime config pool)) attentionKV
   endTime <- getPOSIXTime
   let duration :: Double
       duration = realToFrac (endTime - startTime)

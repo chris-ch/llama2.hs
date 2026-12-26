@@ -49,25 +49,24 @@ Options:
 | `--model-file` | `./data/stories15M.bin` | Model weights |
 | `--tokenizer-file` | `./data/tokenizer.bin` | Tokenizer |
 | `--temperature` | `0.0` | Randomness; `0` always picks the likeliest token |
-| `--steps` | `256` | Maximum number of tokens |
-| `--seed` | current time | Fixes the random choices |
+| `--top-p` | `0.9` | Only sample among the likeliest tokens that add up to this probability; `1` to disable |
+| `--steps` | `256` | Maximum number of tokens, limited to what the model supports; `0` for the maximum |
+| `--seed` | current time | Fixes the random choices (positive number) |
 | `--threads` | half the logical processors, at most 8 | Number of threads |
 
-This is the kind of output you will get (here using the 110M model):
+This is the kind of output you will get (here using the 110M model, with `--seed 123`):
 
 ```text
 <s>
-In that little town, there was a humble house. In the house lived a kind man named Tom. Tom had a big potato farm. He loved to grow potatoes and share them with his friends.
-One day, a little girl named Lily came to Tom's house. She was hungry and asked, "Can I have a potato, please?" Tom smiled and said, "Of course, Lily! I have many potatoes to offer you."
-Tom gave Lily a big potato from his farm. Lily was very happy and said, "Thank you, Tom!" She went back to her home and ate the potato. It was the best potato she had ever tasted.
-The next day, Lily came back to Tom's house with a big smile. She had a big bag of coins. "Tom, I want to give you this coins to say thank you for the potato," she said. Tom was very happy and thanked Lily for the coins.
-From that day on, Lily and Tom became good friends. They would often talk and share potatoes from the humble little house. And they all lived happily ever after.
+In that little town, there was a boy named Tim. Tim was an obedient boy who always listened to his mom and dad. One day, Tim's mom told him, "Tim, you must behave when we go to the store." Tim said, "Yes, mom."
+At the store, Tim saw a big red ball. He wanted to play with it. But he remembered what his mom said about behaving. So, he did not play with the ball. He just looked at it from far away.
+When they got home, Tim's mom saw that he had behaved well. She was very happy. She said, "Good job, Tim! You are a good boy for listening." Tim smiled and felt proud. He knew that being obedient made his mom and dad happy.
 <s>
 ```
 
 ## Reproducible output
 
-With a fixed seed, the output is always the same, whatever the number of threads:
+With a fixed seed, the output is always the same, whatever the number of threads. The samplers work the same way, so [llama2.c](https://github.com/karpathy/llama2.c) should tell the same story when given the same settings:
 
 ```shell
 cabal run -- llama2 --model-file data/stories42M.bin --temperature 0.8 --steps 256 --seed 123 "In that little town"
@@ -75,7 +74,9 @@ cabal run -- llama2 --model-file data/stories42M.bin --temperature 0.8 --steps 2
 
 ```text
 <s>
-In that little town, there was a store. The store was very popular. Everyone loved to go there. The store had many toys and treats for the kids.<0x0A>One day, a little girl named Lily went to the store with her mom. Lily saw a big teddy bear. She asked her mom if she could have it. Her mom said yes. Lily was very happy.<0x0A>When they got home, Lily put the teddy bear in her room. She gave it a hug and a kiss. The teddy bear was her new best friend. They played together all day long.
+In that little town, there was a big fire. The fire was near a house. A family lived in the house. The family had a mom, a dad, and a little girl. The little girl was scared. She saw the fire and felt ashamed.
+The mom saw the little girl was scared. She wanted to help her. So, she told the little girl to cover her head with her hands. The little girl did what her mom said. She covered her head with her hands. The mom hugged her tight.
+The family in the town worked together to stop the fire. They used water and sand to put out the fire. The little girl was not scared anymore. She was happy. The mom and dad were proud of their little girl. They all lived happily ever after.
 <s>
 ```
 
@@ -87,11 +88,10 @@ Results on an AMD Ryzen 7 8845HS (8 cores), with GHC 9.6.7:
 
 | Version | Threads | Tokens/s |
 |---|---|---|
-| C | 1 | 15 |
+| C (`gcc -O3`) | 1 | 15 |
+| C (`gcc -Ofast -march=native`) | 1 | 91 |
 | Haskell | 1 | 22 |
 | Haskell | 8 | 74 |
-
-The C figure depends a lot on the compiler flags used to build `run`. The two versions pick random numbers differently, so they tell different stories for the same seed.
 
 To run them by hand:
 

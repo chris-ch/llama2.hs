@@ -31,7 +31,6 @@ executable llama2
     containers,
     mtl,
     optparse-applicative,
-    random,
     time,
     vector
   ghc-options:

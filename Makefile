@@ -8,6 +8,7 @@ SHELL := bash
 # MODEL (15M, 42M or 110M) defaults to what the README uses for each target.
 MODEL       ?=
 TEMPERATURE ?= 0.8
+TOP_P       ?= 0.9
 STEPS       ?= 256
 SEED        ?=
 PROMPT      ?= In that little town
@@ -29,13 +30,13 @@ export PROMPT
 
 # $(call llama2,model,seed)
 llama2 = cabal run -v1 -- llama2 --model-file data/stories$(1).bin \
-	--temperature $(TEMPERATURE) --steps $(STEPS) $(if $(2),--seed $(2)) -- "$$PROMPT"
+	--temperature $(TEMPERATURE) --top-p $(TOP_P) --steps $(STEPS) $(if $(2),--seed $(2)) -- "$$PROMPT"
 
 .PHONY: help
 help: ## Show this help
 	@awk -F ':.*## ' '/^[a-z0-9-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo
-	@echo '  Settings: MODEL=15M|42M|110M TEMPERATURE STEPS SEED PROMPT C_RUN'
+	@echo '  Settings: MODEL=15M|42M|110M TEMPERATURE TOP_P STEPS SEED PROMPT C_RUN'
 	@echo '  Example:  make run MODEL=110M PROMPT="Once upon a time"'
 
 .PHONY: build
@@ -75,4 +76,4 @@ bench-haskell: build data/stories$(BENCH_MODEL).bin ## Time the Haskell version 
 bench-c: data/stories$(BENCH_MODEL).bin ## Time the C version (default 110M, seed 123)
 	@test -x "$(C_RUN)" || { echo "$(C_RUN) not found: build it from https://github.com/karpathy/llama2.c, or set C_RUN=/path/to/run" >&2; exit 1; }
 	$(TIME) $(C_RUN) data/stories$(BENCH_MODEL).bin -z data/tokenizer.bin \
-		-t $(TEMPERATURE) -n $(STEPS) -s $(FIXED_SEED) -i "$$PROMPT"
+		-t $(TEMPERATURE) -p $(TOP_P) -n $(STEPS) -s $(FIXED_SEED) -i "$$PROMPT"
