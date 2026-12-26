@@ -102,7 +102,7 @@ Every program gets the same model, prompt, seed and thread count, and has to wri
 
 - The C versions are built with `-fopenmp`, which is how llama2.c uses several threads.
 - `-O3` keeps additions in order, so only the multiplications use SIMD. `-Ofast` allows reordering them, which makes full use of it.
-- The Haskell version uses the 128-bit SIMD operations that GHC's native code generator supports since 9.12, in [Simd.hs](project/llama2/Simd.hs). LLVM isn't needed. The C build with `-march=native` can use wider ones.
+- The Haskell version uses the 128-bit SIMD operations that GHC's native code generator supports since 9.12, in the SIMD section of [Main.hs](project/llama2/Main.hs). LLVM isn't needed. The C build with `-march=native` can use wider ones.
 - Extra threads bring Haskell little here, most likely because memory speed is the limit on the bigger models, and handing work to the threads costs too much on the small one.
 - Start-up isn't included. With the 110M model it takes about 0.3 s in Haskell, which reads the whole file, and less than 0.1 s in C, which maps the file into memory.
 
