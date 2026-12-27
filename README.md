@@ -14,7 +14,7 @@ This is a Haskell port of Andrej Karpathy's [llama2.c](https://github.com/karpat
 
 - **One file.** The whole program is in [Main.hs](project/llama2/Main.hs): tokenizer, transformer, sampling and threads.
 - **Pure Haskell.** It has no C code of its own and doesn't need LLVM. The SIMD code comes from GHC's native code generator.
-- **Fast.** On one thread it reaches 74–85% of the speed of llama2.c built with `gcc -Ofast -march=native`, and is several times faster than with `gcc -O3`. See the [figures](#testing-performance).
+- **Fast.** On a single thread it reaches about 80% of the speed of llama2.c built with `gcc -Ofast -march=native`, and is several times faster than with `gcc -O3`. See the [figures](#testing-performance).
 - **Same stories.** With the same settings and seed, it writes the same text as llama2.c. This is checked on every change.
 
 ## Try it without installing Haskell
@@ -45,8 +45,8 @@ make bench                                          # time the C and Haskell ver
 
 ## Running the llama2
 
-You will need to install a few training sets,
-for example the mini stories from [Hugging Face](https://huggingface.co/karpathy/tinyllamas/tree/main):
+You need to download a model,
+for example the one trained on mini stories from [Hugging Face](https://huggingface.co/karpathy/tinyllamas/tree/main):
 
 ```shell
 wget --directory-prefix=data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
@@ -88,7 +88,7 @@ When they got home, Tim's mom saw that he had behaved well. She was very happy. 
 
 ## Reproducible output
 
-With a fixed seed, the output is always the same, whatever the number of threads. The samplers work the same way, so [llama2.c](https://github.com/karpathy/llama2.c) should tell the same story when given the same settings:
+With a fixed seed, the output is always the same, whatever the number of threads. The samplers work the same way, so [llama2.c](https://github.com/karpathy/llama2.c) tells the same story when given the same settings:
 
 ```shell
 cabal run -- llama2 --model-file data/stories42M.bin --temperature 0.8 --steps 256 --seed 123 "In that little town"
@@ -122,6 +122,7 @@ Every program gets the same model, prompt, seed and thread count, and has to wri
 | Haskell | 128-bit | 8 | 448 | 216 | 97 |
 | C, `gcc -Ofast -march=native` | yes | 8 | 686 | 262 | 120 |
 
+- Results vary between sessions: on a single thread, Haskell was at 67% to 85% of the speed of the `-Ofast` build.
 - The C versions are built with `-fopenmp`, which is how llama2.c uses several threads.
 - `-O3` keeps additions in order, so only the multiplications use SIMD. `-Ofast` allows reordering them, which makes full use of it.
 - The Haskell version uses the 128-bit SIMD operations that GHC's native code generator supports since 9.12, in the SIMD section of [Main.hs](project/llama2/Main.hs). LLVM isn't needed. The C build with `-march=native` can use wider ones.

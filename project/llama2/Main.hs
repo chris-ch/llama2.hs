@@ -1,6 +1,3 @@
-{-# LANGUAGE MagicHash #-}
-{-# LANGUAGE UnboxedTuples #-}
-
 module Main (main) where
 
 import qualified Data.Binary.Get as BG
