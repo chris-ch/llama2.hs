@@ -26,10 +26,6 @@ import Data.Bits (shiftL, shiftR, xor, (.&.))
 import Data.ByteString (packCStringLen)
 import Data.ByteString.Internal (toForeignPtr)
 import GHC.Conc (getNumProcessors)
-import GHC.Exts (Addr#, Float (F#), FloatX4#, Int (I#), Int#, Ptr (Ptr), broadcastFloatX4#, indexFloatOffAddr#,
-  indexFloatOffAddrAsFloatX4#, plusFloatX4#, readFloatOffAddrAsFloatX4#, timesFloatX4#, unpackFloatX4#,
-  writeFloatOffAddrAsFloatX4#, (+#))
-import GHC.IO (IO (IO))
 import GHC.IO.Encoding (getFileSystemEncoding)
 import Numeric (readHex)
 import Text.Printf (printf)
@@ -471,64 +467,48 @@ parallelTraversal items action = do
     mapM (takeMVar . snd) slots
 
 --------------------------------------------------------------------------------
--- SIMD
+-- Numeric loops
 --------------------------------------------------------------------------------
 
--- Numeric loops over 4 floats at a time. They need GHC 9.12 or later, whose
--- native code generator supports 128-bit SIMD, which every x86-64 CPU has.
+-- The same loops as on the master branch, without SIMD: one float at a time.
 -- Nothing here checks bounds: that is up to the callers.
 
--- Dot product of two arrays of the given length. There are four running sums
--- of 4 lanes, so that the CPU can overlap the additions rather than wait for
--- the previous one. Reading the arrays in order matters just as much: working
--- on several matrix rows at once halves the speed when they aren't cached.
-dotProduct :: Int -> Ptr Float -> Ptr Float -> IO Float
-dotProduct !size (Ptr row) (Ptr input) = loop 0 zero zero zero zero
+-- Dot product of two arrays of the given length. There are four running sums,
+-- so that the CPU can overlap the additions rather than wait for the previous one.
+dotProduct :: Int -> F.Ptr Float -> F.Ptr Float -> IO Float
+dotProduct !size !row !input = loop 0 0 0 0 0
   where
-    !zero = broadcastFloatX4# 0.0#
-    loop :: Int -> FloatX4# -> FloatX4# -> FloatX4# -> FloatX4# -> IO Float
-    loop !i@(I# i#) a b c d
-      | i + 16 <= size = loop (i + 16) (laneTotals i# a) (laneTotals (i# +# 4#) b) (laneTotals (i# +# 8#) c) (laneTotals (i# +# 12#) d)
-      | otherwise = return $! dotProductRemainder size row input i (laneAdder (plusFloatX4# (plusFloatX4# a b) (plusFloatX4# c d)))
-    laneTotals :: Int# -> FloatX4# -> FloatX4#
-    laneTotals i total = productAccumulator row i (indexFloatOffAddrAsFloatX4# input i) total
-    {-# INLINE laneTotals #-}
+    loop :: Int -> Float -> Float -> Float -> Float -> IO Float
+    loop !i !a !b !c !d
+      | i + 4 <= size = do
+          a' <- productAccumulator i a
+          b' <- productAccumulator (i + 1) b
+          c' <- productAccumulator (i + 2) c
+          d' <- productAccumulator (i + 3) d
+          loop (i + 4) a' b' c' d'
+      | otherwise = remainder i ((a + b) + (c + d))
+    remainder :: Int -> Float -> IO Float
+    remainder !i !total
+      | i < size = productAccumulator i total >>= remainder (i + 1)
+      | otherwise = return total
+    -- total + row[i] * input[i]
+    productAccumulator :: Int -> Float -> IO Float
+    productAccumulator !i !total = do
+      weight <- F.peekElemOff row i
+      x <- F.peekElemOff input i
+      return $! total + weight * x
+    {-# INLINE productAccumulator #-}
 
 -- Adds an array, multiplied by a factor, to the output.
-scaledAdder :: Int -> Float -> Ptr Float -> Ptr Float -> IO ()
-scaledAdder !size factor@(F# factor#) source@(Ptr source#) out@(Ptr out#) = loop 0
+scaledAdder :: Int -> Float -> F.Ptr Float -> F.Ptr Float -> IO ()
+scaledAdder !size !factor !source !out = loop 0
   where
-    !factors = broadcastFloatX4# factor#
     loop :: Int -> IO ()
-    loop !i@(I# i#)
-      | i + 4 <= size = do
-          IO $ \s0 -> case readFloatOffAddrAsFloatX4# out# i# s0 of
-            (# s1, y #) -> (# writeFloatOffAddrAsFloatX4# out# i# (productAccumulator source# i# factors y) s1, () #)
-          loop (i + 4)
-      | i < size = do
-          x <- F.peekElemOff source i
-          y <- F.peekElemOff out i
-          F.pokeElemOff out i (y + factor * x)
-          loop (i + 1)
-      | otherwise = return ()
-
--- total + row[i .. i + 3] * x
-productAccumulator :: Addr# -> Int# -> FloatX4# -> FloatX4# -> FloatX4#
-productAccumulator row i x total = plusFloatX4# total (timesFloatX4# (indexFloatOffAddrAsFloatX4# row i) x)
-{-# INLINE productAccumulator #-}
-
-laneAdder :: FloatX4# -> Float
-laneAdder lanes = case unpackFloatX4# lanes of
-  (# w, x, y, z #) -> (F# w + F# x) + (F# y + F# z)
-{-# INLINE laneAdder #-}
-
--- Finishes a dot product from the given index, one element at a time.
-dotProductRemainder :: Int -> Addr# -> Addr# -> Int -> Float -> Float
-dotProductRemainder !size row input = loop
-  where
-    loop !i@(I# i#) !total
-      | i < size = loop (i + 1) (total + F# (indexFloatOffAddr# row i#) * F# (indexFloatOffAddr# input i#))
-      | otherwise = total
+    loop !i = when (i < size) $ do
+      x <- F.peekElemOff source i
+      y <- F.peekElemOff out i
+      F.pokeElemOff out i (y + factor * x)
+      loop (i + 1)
 
 --------------------------------------------------------------------------------
 -- LLM Structure
