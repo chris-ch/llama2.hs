@@ -130,3 +130,7 @@ Every program gets the same model, prompt, seed and thread count, and has to wri
 - Start-up isn't included. With the 110M model it takes about 0.3 s in Haskell, which reads the whole file, and less than 0.1 s in C, which maps the file into memory.
 
 `make bench` is a quicker check that simply runs both programs on the 110M model. It uses a single-threaded `./run` executable that you provide, or `C_RUN=/path/to/run`.
+
+## What's next
+
+[OpenLLM Clash](https://github.com/chris-ch/openllm-clash) takes the idea further: a newer model, Qwen3-1.7B, on a small FPGA board, with the hardware written in Haskell. It works in simulation, and is waiting for its first run on a real board.
