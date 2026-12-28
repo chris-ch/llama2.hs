@@ -115,18 +115,19 @@ Every program gets the same model, prompt, seed and thread count, and has to wri
 
 | Version | SIMD | Threads | 15M | 42M | 110M |
 |---|---|---|---|---|---|
-| C, `gcc -O3` | partly | 1 | 122 | 42 | 15 |
-| Haskell | 128-bit | 1 | 449 | 223 | 92 |
-| C, `gcc -Ofast -march=native` | yes | 1 | 609 | 268 | 109 |
-| C, `gcc -O3` | partly | 8 | 595 | 234 | 88 |
-| Haskell | 128-bit | 8 | 448 | 216 | 97 |
-| C, `gcc -Ofast -march=native` | yes | 8 | 686 | 262 | 120 |
+| C, `gcc -O3` | partly | 1 | 120 | 41 | 15 |
+| Haskell | 128-bit | 1 | 435 | 208 | 83 |
+| C, `gcc -Ofast -march=native` | yes | 1 | 624 | 249 | 98 |
+| C, `gcc -O3` | partly | 8 | 585 | 216 | 88 |
+| Haskell | 128-bit | 8 | 554 | 232 | 94 |
+| C, `gcc -Ofast -march=native` | yes | 8 | 723 | 270 | 105 |
 
 - Results vary between sessions: on a single thread, Haskell was at 67% to 85% of the speed of the `-Ofast` build.
 - The C versions are built with `-fopenmp`, which is how llama2.c uses several threads.
 - `-O3` keeps additions in order, so only the multiplications use SIMD. `-Ofast` allows reordering them, which makes full use of it.
 - The Haskell version uses the 128-bit SIMD operations that GHC's native code generator supports since 9.12, in the SIMD section of [Main.hs](project/llama2/Main.hs). LLVM isn't needed. The C build with `-march=native` can use wider ones.
-- Extra threads bring Haskell little here, most likely because memory speed is the limit on the bigger models, and handing work to the threads costs too much on the small one.
+- Extra threads help most on the small model. On the bigger ones, memory speed is most likely the limit, for C as well.
+- Waiting threads check for new work for a moment before going to sleep, because waking them up takes long compared with the work itself. This keeps the processors busier than the speed alone suggests; use `--threads` to limit it.
 - Start-up isn't included. With the 110M model it takes about 0.3 s in Haskell, which reads the whole file, and less than 0.1 s in C, which maps the file into memory.
 
 `make bench` is a quicker check that simply runs both programs on the 110M model. It uses a single-threaded `./run` executable that you provide, or `C_RUN=/path/to/run`.

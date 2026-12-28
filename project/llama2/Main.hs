@@ -15,20 +15,21 @@ import Control.Concurrent (MVar, forkOn, newEmptyMVar, putMVar, setNumCapabiliti
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad.Reader (ReaderT(runReaderT), MonadIO(liftIO), asks)
 import Control.Monad.State (evalStateT, StateT, get, put )
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortBy)
 import Data.Maybe (fromMaybe)
 import Data.Ord (Down(Down), comparing)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import System.IO (hFlush, stdout)
-import Control.Monad (forM_, forM, forever, replicateM, void, when)
+import Control.Monad (forM_, forM, replicateM, void, when)
 import Data.Bits (shiftL, shiftR, xor, (.&.))
 import Data.ByteString (packCStringLen)
 import Data.ByteString.Internal (toForeignPtr)
 import GHC.Conc (getNumProcessors)
-import GHC.Exts (Addr#, Float (F#), FloatX4#, Int (I#), Int#, Ptr (Ptr), broadcastFloatX4#, indexFloatOffAddr#,
-  indexFloatOffAddrAsFloatX4#, plusFloatX4#, readFloatOffAddrAsFloatX4#, timesFloatX4#, unpackFloatX4#,
-  writeFloatOffAddrAsFloatX4#, (+#))
+import GHC.Exts (Addr#, Float (F#), FloatX4#, Int (I#), Int#, MutableByteArray#, Ptr (Ptr), RealWorld,
+  atomicReadIntArray#, atomicWriteIntArray#, broadcastFloatX4#, casIntArray#, fetchAddIntArray#, indexFloatOffAddr#,
+  indexFloatOffAddrAsFloatX4#, newPinnedByteArray#, plusFloatX4#, readFloatOffAddrAsFloatX4#, timesFloatX4#,
+  unpackFloatX4#, writeFloatOffAddrAsFloatX4#, (+#))
 import GHC.IO (IO (IO))
 import GHC.IO.Encoding (getFileSystemEncoding)
 import Numeric (readHex)
@@ -422,39 +423,144 @@ rawByte piece = do
 -- Parallelism
 --------------------------------------------------------------------------------
 
--- Threads kept alive for the whole run, each waiting for its next job
+-- Threads kept alive for the whole run. They share out the work through atomic
+-- counters, and keep checking them for a moment before going to sleep: the jobs
+-- are so short that waking threads up would take a good part of the time.
 data WorkerPool = WorkerPool
   { poolSize :: Int, -- including the calling thread
-    poolJobs :: [MVar (IO ())]
+    poolJob :: IORef Job,
+    poolFailure :: IORef (Maybe SomeException), -- the first one of the current job
+    jobNumber :: Counter, -- a new number tells the workers to start
+    nextIndex :: Counter,
+    busyWorkers :: Counter,
+    spinLimit :: Int, -- checks of a counter before going to sleep
+    callerAlarm :: Alarm,
+    workerAlarms :: [Alarm]
   }
+
+-- An action to run for every index in [0, count)
+data Job = Job Int (Int -> IO ())
 
 newWorkerPool :: Int -> IO WorkerPool
 newWorkerPool size = do
   setNumCapabilities size
-  jobs <- forM [1 .. size - 1] $ \i -> do
-    job <- newEmptyMVar
-    void $ forkOn i $ forever $ do
-      task <- takeMVar job
-      task
-    return job
-  return WorkerPool {poolSize = size, poolJobs = jobs}
+  processors <- getNumProcessors
+  poolJob <- newIORef (Job 0 (const (return ())))
+  poolFailure <- newIORef Nothing
+  jobNumber <- newCounter
+  nextIndex <- newCounter
+  busyWorkers <- newCounter
+  callerAlarm <- newAlarm
+  workerAlarms <- replicateM (size - 1) newAlarm
+  let -- With more threads than processors, waiting threads must get out of the way
+      spinLimit = if size <= processors then 100_000 else 1_000
+      pool = WorkerPool {poolSize = size, ..}
+      worker alarm previous = do
+        number <- spinBarrier spinLimit alarm jobNumber (/= previous)
+        jobShare pool
+        busy <- counterAddition busyWorkers (-1)
+        when (busy == 1) $ alarmSignal callerAlarm
+        worker alarm number
+  forM_ (zip [1 ..] workerAlarms) $ \(i, alarm) -> forkOn i (worker alarm 0)
+  return pool
 
 -- Runs the action for every index in [0, count), returning once all are done.
 -- Must not be nested. The first failure, if any, is rethrown in the caller.
 parallelLoop :: WorkerPool -> Int -> (Int -> IO ()) -> IO ()
-parallelLoop WorkerPool {poolJobs} count action = do
-  counter <- newIORef 0
+parallelLoop pool@WorkerPool {poolSize, poolJob, poolFailure, jobNumber, nextIndex, busyWorkers, spinLimit, callerAlarm, workerAlarms} count action = do
+  writeIORef poolJob (Job count action)
+  counterReset nextIndex 0
+  counterReset busyWorkers (poolSize - 1)
+  void $ counterAddition jobNumber 1
+  mapM_ alarmSignal workerAlarms
+  jobShare pool
+  void $ spinBarrier spinLimit callerAlarm busyWorkers (== 0)
+  failure <- readIORef poolFailure
+  forM_ failure $ \exception -> writeIORef poolFailure Nothing >> throwIO exception
+
+-- One thread's part of the current job: takes the next index until none is left
+jobShare :: WorkerPool -> IO ()
+jobShare WorkerPool {poolJob, poolFailure, nextIndex} = do
+  Job count action <- readIORef poolJob
   let loop = do
-        i <- atomicModifyIORef' counter (\n -> (n + 1, n))
+        i <- counterAddition nextIndex 1
         when (i < count) $ action i >> loop
-      attempt = try loop :: IO (Either SomeException ())
-  pending <- forM (take (count - 1) poolJobs) $ \job -> do
-    completion <- newEmptyMVar
-    putMVar job (attempt >>= putMVar completion)
-    return completion
-  own <- attempt
-  others <- mapM takeMVar pending
-  either throwIO return $ sequence_ (own : others)
+  outcome <- try loop
+  case outcome of
+    Right () -> return ()
+    Left exception -> atomicModifyIORef' poolFailure $ \first -> (Just (fromMaybe exception first), ())
+
+-- Waits until the counter meets the condition, and returns its value. Going to
+-- sleep after a while matters when there are fewer free processors than threads:
+-- a waiting thread would otherwise hold up the ones that still have work to do.
+spinBarrier :: Int -> Alarm -> Counter -> (Int -> Bool) -> IO Int
+spinBarrier spinLimit Alarm {sleeper, bell} counter condition = loop spinLimit
+  where
+    loop !spins = do
+      value <- counterValue counter
+      if condition value then return value
+        else if spins > 0 then loop (spins - 1)
+        else do
+          counterReset sleeper 1
+          -- The counter may have changed just before the alarm was set
+          latest <- counterValue counter
+          signalled <- if condition latest then (== 0) <$> counterExchange sleeper 0 else return True
+          when signalled $ takeMVar bell
+          loop spinLimit
+{-# INLINE spinBarrier #-}
+
+-- Wakes up one particular thread, if it is asleep
+data Alarm = Alarm
+  { sleeper :: Counter, -- 1 when the thread is asleep, or about to be
+    bell :: MVar ()
+  }
+
+newAlarm :: IO Alarm
+newAlarm = Alarm <$> newCounter <*> newEmptyMVar
+
+-- To be used after changing the counter that the thread is waiting for
+alarmSignal :: Alarm -> IO ()
+alarmSignal Alarm {sleeper, bell} = do
+  asleep <- counterValue sleeper
+  when (asleep == 1) $ do
+    before <- counterExchange sleeper 0
+    when (before == 1) $ putMVar bell ()
+
+-- An integer that several threads can change at the same time
+data Counter = Counter (MutableByteArray# RealWorld)
+
+-- Takes 256 bytes and uses the middle, so that no other data shares its cache line
+newCounter :: IO Counter
+newCounter = do
+  counter <- IO $ \s0 -> case newPinnedByteArray# 256# s0 of
+    (# s1, array #) -> (# s1, Counter array #)
+  counterReset counter 0
+  return counter
+
+counterValue :: Counter -> IO Int
+counterValue (Counter array) = IO $ \s0 -> case atomicReadIntArray# array 16# s0 of
+  (# s1, value #) -> (# s1, I# value #)
+
+counterReset :: Counter -> Int -> IO ()
+counterReset (Counter array) (I# value) = IO $ \s0 -> case atomicWriteIntArray# array 16# value s0 of
+  s1 -> (# s1, () #)
+
+-- Sets a new value and returns the one from before
+counterExchange :: Counter -> Int -> IO Int
+counterExchange counter value = do
+  before <- counterValue counter
+  swapped <- counterSwap counter before value
+  if swapped then return before else counterExchange counter value
+
+-- Sets the new value only if the counter still has the expected one
+counterSwap :: Counter -> Int -> Int -> IO Bool
+counterSwap (Counter array) (I# expected) (I# value) = IO $ \s0 -> case casIntArray# array 16# expected value s0 of
+  (# s1, before #) -> (# s1, I# before == I# expected #)
+
+-- Returns the value from before the addition
+counterAddition :: Counter -> Int -> IO Int
+counterAddition (Counter array) (I# amount) = IO $ \s0 -> case fetchAddIntArray# array 16# amount s0 of
+  (# s1, value #) -> (# s1, I# value #)
 
 parallelTraversal :: [a] -> (a -> IO b) -> TransformerResult [b]
 parallelTraversal items action = do
